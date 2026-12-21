@@ -3,18 +3,18 @@
 # --progress-json events and "cancel" on stdin, and streaming of the DiT blocks' weights
 # from CPU memory (--dit-offload-blocks) so that 4K output fits on a 16 GB GPU; INT8
 # linear layers and attention in the DiT (--dit-linear, --dit-attention); --height, and
-# torch.compile by default only where it saves time.
+# torch.compile by default only where it saves time. 2026-12-22: PyTorch and the models
+# are imported after the arguments are checked and the cancel watch has started; the
+# writer and the progress lines are in their own modules, the same as RelayVSR's.
 """Offline, single-GPU, streaming ReCaVSR inference."""
 
 from __future__ import annotations
 
-import _thread
 import argparse
 import json
 import math
 import os
 import sys
-import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -29,19 +29,17 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 
 # ruff: noqa: E402
-import numpy as np
-import torch
-from safetensors.torch import load_file
-
+# Only what checking the arguments needs. PyTorch and the models take about 6 s to
+# import: main imports them after the cancel watch has started, so that --help, a
+# wrong argument and a cancel right after the start are quick.
 from recavsr_infer.color import RGB48_WHITE, probe_colors
-from recavsr_infer.color_fix import adain_color_fix, wavelet_color_fix
 from recavsr_infer.encoding import VideoEncoder, add_video_encoder_args
-from recavsr_infer.media import (
-    FrameCount,
-    VideoWriter,
-    prefetch,
-    probe_input,
-    read_frames,
+from recavsr_infer.progress import (
+    CANCELED_EXIT_CODE,
+    PROGRESS_PREFIX,
+    emit_progress,
+    print_line,
+    run,
 )
 from recavsr_infer.runtime.constants import (
     BODY_RGB_FRAMES,
@@ -49,30 +47,7 @@ from recavsr_infer.runtime.constants import (
     ROPE_WINDOW_LATENTS,
     SPATIAL_TOKEN_STRIDE,
 )
-from recavsr_infer.runtime.decoder import create_decoder_session, load_decoder
-from recavsr_infer.runtime.flashdecoder import decode_block
-from recavsr_infer.runtime.offload import (
-    BlockStreamer,
-    nvenc_bytes,
-    plan_offload,
-    spread,
-    trim_cached_memory,
-)
-from recavsr_infer.runtime.transformer import TransformerSession
-from recavsr_infer.video import (
-    LQBlock,
-    assemble_blocks,
-    enlarge_frames,
-    quantize_rgb,
-    scaled_size,
-    size_for_height,
-    validate_scale,
-)
-from recavsr_infer.weights import block_profile, load_model, validate_package
-
-PROGRESS_PREFIX = "@@progress "
-# Exit status of a canceled run (Ctrl+C, or "cancel" on stdin with --progress-json).
-CANCELED_EXIT_CODE = 130
+from recavsr_infer.sizing import scaled_size, size_for_height, validate_scale
 
 
 def offload_count(value):
@@ -100,8 +75,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--output",
         required=True,
         type=Path,
-        help="Output video: .mp4, .mov or .mkv (.mkv only for --video-codec ffv1, "
-        "no .mov for libsvtav1).",
+        help="Output video: .mp4, .mov or .mkv (no .mov for --video-codec ffv1 or "
+        "libsvtav1).",
     )
     size = parser.add_mutually_exclusive_group()
     size.add_argument(
@@ -260,40 +235,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def watch_cancel():
-    """With --progress-json: a "cancel" line on stdin stops the run like Ctrl+C.
-
-    The KeyboardInterrupt is raised in the main thread once it is back in Python,
-    so the writer removes its temporary file.
-    """
-    if sys.stdin is None:
-        return
-
-    def watch():
-        try:
-            for line in sys.stdin:
-                if line.strip() == "cancel":
-                    _thread.interrupt_main()
-                    return
-        except (OSError, ValueError):
-            pass
-
-    threading.Thread(target=watch, name="cancel-watch", daemon=True).start()
-
-
-def print_line(text, stream=None):
-    # One write with the newline, so no other output lands inside the line.
-    stream = stream or sys.stdout
-    stream.write(text + "\n")
-    stream.flush()
-
-
-def emit_progress(enabled, event, **fields):
-    if enabled:
-        line = json.dumps({"event": event, **fields}, ensure_ascii=False)
-        print_line(PROGRESS_PREFIX + line)
-
-
 class StepTimer:
     """GPU time of the DiT and decoder steps, summed as the steps finish."""
 
@@ -316,6 +257,12 @@ class StepTimer:
 def output_frames(decoded, items, lq, offset, args, encoder):
     """Decoded [1,3,T,H,W] frames, cropped, which start at frame ``offset`` of the
     block -> integer RGB [H,W,3] tensors."""
+    import numpy as np
+    import torch
+
+    from recavsr_infer.color_fix import adain_color_fix, wavelet_color_fix
+    from recavsr_infer.video import quantize_rgb
+
     white, dtype = (
         (RGB48_WHITE, torch.uint16) if encoder.high_bit_depth else (255, torch.uint8)
     )
@@ -343,7 +290,17 @@ def compile_pays(frames, height, width):
 
 def plan_memory(args, height, width, encoder, device):
     """Which part of the DiT stays in CPU memory, from the free GPU memory."""
+    import torch
+
+    from recavsr_infer.runtime.offload import nvenc_bytes, plan_offload
+    from recavsr_infer.weights import block_profile, validate_package
+
     validate_package(args.model_dir)
+    # The decoder's weights too, before the DiT loads (else found out only after it).
+    weights = (args.model_dir / "vae.safetensors" if args.decoder == "wan"
+               else Path(args.decoder_checkpoint))
+    if not weights.is_file() or weights.stat().st_size == 0:
+        raise ValueError(f"Missing or empty model file for --decoder {args.decoder}: {weights}")
     block_bytes, actions = block_profile(
         args.model_dir, int8_linear=args.dit_linear == "int8"
     )
@@ -377,6 +334,18 @@ def write_report(path: Path, report: dict[str, Any]) -> None:
 
 
 def main(args) -> None:
+    import torch
+    from safetensors.torch import load_file
+
+    from recavsr_infer.media import FrameCount, prefetch, probe_input, read_frames
+    from recavsr_infer.runtime.decoder import create_decoder_session, load_decoder
+    from recavsr_infer.runtime.flashdecoder import decode_block
+    from recavsr_infer.runtime.offload import BlockStreamer, spread, trim_cached_memory
+    from recavsr_infer.runtime.transformer import TransformerSession
+    from recavsr_infer.video import LQBlock, assemble_blocks, enlarge_frames
+    from recavsr_infer.weights import load_model
+    from recavsr_infer.writer import VideoWriter
+
     torch.set_num_threads(min(8, os.cpu_count() or 1))
     device = torch.device(args.device)
     if device.type != "cuda" or not torch.cuda.is_available():
@@ -476,7 +445,10 @@ def main(args) -> None:
             torch.cuda.reset_peak_memory_stats(device)
             torch.cuda.synchronize(device)
             start_time = time.perf_counter()
-            with VideoWriter(args.output, info.rate, encoder) as writer:
+            with VideoWriter(
+                args.output, info.rate, encoder, prefix=".recavsr-",
+                queue_frames=BODY_RGB_FRAMES,
+            ) as writer:
                 emit_progress(emit, "temporary", path=str(writer.temporary))
                 block_time = start_time
                 for index, (items, length) in enumerate(assemble_blocks(frames)):
@@ -583,29 +555,28 @@ def main(args) -> None:
                     raise
     finally:
         frames.close()
+    # Up to the finished file, with what the encoder still held (as RelayVSR and FlashVSR+
+    # count it); the report's model loop time stops before that.
+    seconds = time.perf_counter() - start_time
     emit_progress(
         emit,
         "done",
         frames=writer.frames,
-        fps=round(writer.frames / elapsed, 4),
+        fps=round(writer.frames / seconds, 4),
         output=str(args.output),
-        inference_seconds=round(elapsed, 3),
+        inference_seconds=round(seconds, 3),
         vram_peak_gib=round(report["peak_allocated_gib"], 2),
         vram_reserved_peak_gib=round(report["peak_reserved_gib"], 2),
     )
-    print_line(
-        json.dumps({k: v for k, v in report.items() if k != "settings"}, indent=2)
-    )
+    if emit:  # a front end: one line (the report is in the .json file beside the output)
+        print_line(f"Saved {writer.frames} frames to {args.output} ({seconds:.2f}s); "
+                   f"report: {report_path}")
+    else:
+        print_line(
+            json.dumps({k: v for k, v in report.items() if k != "settings"}, indent=2)
+        )
 
 
 if __name__ == "__main__":
     arguments = parse_args()
-    if arguments.progress_json:
-        watch_cancel()
-    try:
-        main(arguments)
-    except KeyboardInterrupt:
-        print_line("\nCanceled", sys.stderr)
-        # The temporary file is gone. Skip the interpreter's cleanup, which would wait for
-        # the encoder: SVT-AV1 takes 12 s to stop at 4K.
-        os._exit(CANCELED_EXIT_CODE)
+    run(main, arguments, arguments.progress_json)

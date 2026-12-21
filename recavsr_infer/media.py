@@ -1,18 +1,16 @@
 # Added in this fork (2026-12-21). Licensed under the Apache License, Version 2.0,
-# like the rest of ReCaVSR (see LICENSE). FrameCount, prefetch and VideoWriter are
-# adapted from the RelayVSR fork's refvsr_inference/media.py (Apache License 2.0).
-"""Incremental video input and output: no more than a few blocks are in memory.
+# like the rest of ReCaVSR (see LICENSE). FrameCount and prefetch are adapted from the
+# RelayVSR fork's refvsr_inference/media.py (Apache License 2.0). 2026-12-22: the
+# output (VideoWriter) moved to writer.py.
+"""Incremental video input: no more than a few blocks are in memory.
 
-Input frames are decoded (and enlarged) ahead on one background thread; output
-frames are converted, encoded and muxed on another.
+Input frames are decoded (and enlarged) ahead on a background thread.
 """
 
 from __future__ import annotations
 
-import os
 import queue
 import re
-import tempfile
 import threading
 from dataclasses import dataclass
 from fractions import Fraction
@@ -20,10 +18,8 @@ from pathlib import Path
 
 import av
 import cv2
-import torch
 
-from .color import RGBDecoder, YUVEncoderInput
-from .encoding import CONTAINER_FORMATS
+from .color import RGBDecoder
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp"}
 DEFAULT_IMAGE_FPS = 25
@@ -229,197 +225,3 @@ def prefetch(iterator, depth):
         stop.set()
         while thread.is_alive():
             thread.join(timeout=0.1)
-
-
-def publish(temporary, destination):
-    """Move a finished file into place; FileExistsError if something is there."""
-    if os.name != "nt":  # Windows' rename already refuses to overwrite
-        try:
-            os.link(temporary, destination)
-        except FileExistsError:
-            raise
-        except OSError:  # no hard links on this file system
-            if destination.exists() or destination.is_symlink():
-                raise FileExistsError(f"Output exists: {destination}") from None
-        else:
-            temporary.unlink()
-            return
-    os.rename(temporary, destination)
-
-
-class VideoWriter:
-    """Writes RGB frames to a temporary file next to ``path``; ``finish``
-    completes it and moves it into place. Leaving the ``with`` block without
-    ``finish`` (an error, a cancel) removes the temporary file.
-
-    Color conversion, encoding and muxing run on a background thread, so the
-    encoder works while the model computes the next block. ``write`` hands
-    frames over through a queue about one block long and raises the thread's
-    error, if it had one. Every wait has a short timeout, so Ctrl+C (and
-    "cancel") interrupts it on Windows too. The thread also writes what the encoder still
-    holds at the end: SVT-AV1 is busy with that for tens of seconds at 4K, up to 10 s of it
-    in one call. An error or a cancel does not wait for such a call to return.
-
-    A frame is copied into a reused page-locked buffer on a separate
-    stream, without waiting for the GPU: the thread waits for the copy, so the
-    caller can queue the next frame's work while this one finishes.
-    """
-
-    QUEUE_FRAMES = 8
-    STOP_SECONDS = 1  # how long to wait for the thread after an error or a cancel
-
-    def __init__(self, path, rate, encoder):
-        self.path, self.rate, self.encoder = Path(path), Fraction(rate), encoder
-        self.container = self.stream = self.temporary = None
-        self.to_yuv = YUVEncoderInput(encoder.encoder_pixel_format)
-        self.frames = 0  # frames handed to write()
-        self.encoded = 0  # frames the thread has encoded
-        self.error = None
-        self.queue = queue.Queue(maxsize=self.QUEUE_FRAMES)
-        self.stop = threading.Event()
-        self.container_lock = threading.Lock()  # the thread uses it, __exit__ closes it
-        self.thread = None
-        self.copy_stream = None
-        self.buffers = None  # free page-locked buffers
-
-    def __enter__(self):
-        suffix = self.path.suffix.lower()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        handle = tempfile.NamedTemporaryFile(
-            prefix=".recavsr-", suffix=suffix, dir=self.path.parent, delete=False
-        )
-        self.temporary = Path(handle.name)
-        handle.close()
-        try:
-            self.container = av.open(
-                str(self.temporary), mode="w", format=CONTAINER_FORMATS[suffix]
-            )
-        except BaseException:
-            self.temporary.unlink(missing_ok=True)
-            raise
-        self.thread = threading.Thread(
-            target=self._run, name="video-writer", daemon=True
-        )
-        self.thread.start()
-        return self
-
-    def write(self, frame):
-        """Queue a CUDA tensor of RGB [H,W,3]: uint8, or uint16 for 10-bit output."""
-        self._put(self._copy_from_gpu(frame))
-        self.frames += 1
-
-    def _put(self, item):
-        while True:
-            self._raise_error()
-            try:
-                self.queue.put(item, timeout=0.1)
-                return
-            except queue.Full:
-                continue
-
-    def _copy_from_gpu(self, frame):
-        """Start copying ``frame`` to a free page-locked buffer; return
-        (buffer, copy-done event) without waiting for the copy."""
-        if self.buffers is None:
-            self.copy_stream = torch.cuda.Stream(frame.device)
-            # The queue's frames, the one being encoded, and the one being copied.
-            self.buffers = queue.Queue()
-            for _ in range(self.QUEUE_FRAMES + 2):
-                self.buffers.put(
-                    torch.empty(frame.shape, dtype=frame.dtype, pin_memory=True)
-                )
-        while True:
-            self._raise_error()
-            try:
-                buffer = self.buffers.get(timeout=0.1)
-                break
-            except queue.Empty:
-                continue
-        ready = torch.cuda.Event()
-        ready.record(torch.cuda.current_stream(frame.device))
-        with torch.cuda.stream(self.copy_stream):
-            self.copy_stream.wait_event(ready)
-            buffer.copy_(frame, non_blocking=True)
-            copied = torch.cuda.Event()
-            copied.record(self.copy_stream)
-        # Keep the GPU memory from being reused before the copy has read it.
-        frame.record_stream(self.copy_stream)
-        return buffer, copied
-
-    def _raise_error(self):
-        if self.error is not None:
-            raise RuntimeError(f"Encoding failed: {self.error}") from self.error
-
-    def _run(self):
-        try:
-            while not self.stop.is_set():
-                try:
-                    item = self.queue.get(timeout=0.1)
-                except queue.Empty:
-                    continue
-                if item is None:
-                    if self.stream is not None:
-                        self._mux(self.stream.encode_lazy(None))
-                    return
-                buffer, copied = item
-                copied.synchronize()
-                self._encode(buffer.numpy())
-                self.buffers.put(buffer)
-        except BaseException as error:  # reported by write() / finish()
-            self.error = error
-
-    def _encode(self, rgb):
-        height, width = rgb.shape[:2]
-        if self.stream is None:
-            with self.container_lock:
-                if self.stop.is_set():
-                    return
-                stream = self.container.add_stream(self.encoder.codec, rate=self.rate)
-            self.encoder.configure(stream.codec_context, width, height)
-            if self.encoder.hevc and self.path.suffix.lower() in (".mp4", ".mov"):
-                stream.codec_context.codec_tag = "hvc1"  # for Apple players
-            self.stream = stream
-        yuv = self.to_yuv(rgb)
-        # The filter graph's frames carry its 1/1000 time base: number them in
-        # the encoder's, 1/fps (add_stream's rate), instead.
-        yuv.time_base = 1 / self.rate
-        yuv.pts = self.encoded
-        self._mux(self.stream.encode(yuv))
-        self.encoded += 1
-
-    def _mux(self, packets):
-        for packet in packets:
-            with self.container_lock:
-                if self.stop.is_set():
-                    return
-                self.container.mux(packet)
-
-    def _join(self):
-        while self.thread is not None and self.thread.is_alive():
-            self.thread.join(timeout=0.1)
-
-    def finish(self):
-        """Encode what is queued and move the finished video into place."""
-        self._put(None)
-        self._join()
-        self._raise_error()
-        if self.stream is None:
-            raise ValueError("Cannot write an empty video.")
-        container, self.container = self.container, None
-        container.close()
-        publish(self.temporary, self.path)
-
-    def __exit__(self, exc_type, exc, traceback):
-        # After an error or a cancel the thread stops after its current frame, but it may
-        # be in a long call of the encoder. Once stop is set it leaves the container alone.
-        self.stop.set()
-        self.thread.join(timeout=self.STOP_SECONDS)
-        try:
-            with self.container_lock:
-                if self.container is not None:
-                    self.container.close()
-        except Exception:
-            if exc_type is None:
-                raise
-        finally:
-            self.temporary.unlink(missing_ok=True)

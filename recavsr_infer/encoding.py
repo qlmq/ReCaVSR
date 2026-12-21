@@ -3,11 +3,12 @@
 # refvsr_inference/encoding.py (Apache License 2.0).
 """Output video encoders: the codec table, per-codec defaults and validation.
 
-The option names follow FlashVSR+ (``--video-codec``, ``--video-preset``,
-``--video-tune``, ...). libx264 defaults to ReCaVSR's original settings (medium,
-CRF 18, no tune, 8-bit 4:2:0, or 4:4:4 for an odd width or height, which 4:2:0
-cannot hold); the other codecs to a quality that should be close to it (estimated,
-not measured). Tuning beyond that is up to the caller, through the options.
+The same file in the RelayVSR and ReCaVSR forks except for the part marked as the
+engine's below: change both together. The option names follow FlashVSR+
+(``--video-codec``, ``--video-preset``, ``--video-tune``, ...). libx264 defaults to
+the engine's original settings (below); the other codecs, which the originals do not
+have, to a quality that should be close to it (estimated, not measured). Tuning beyond
+that is up to the caller, through the options.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import ctypes
 import os
 import re
 import shlex
+import warnings
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from functools import cache
@@ -26,6 +28,12 @@ import av.logging
 import numpy as np
 
 from .color import tag_bt709
+
+# --- This engine's part; the rest of the file is the same in RelayVSR and ReCaVSR. ---
+# libx264 with nothing given: ReCaVSR's original settings (medium, CRF 18, no tune,
+# 8-bit 4:2:0).
+X264_PRESET = "medium"
+# --- End of the engine's part. ---
 
 X26X_PRESETS = (
     "ultrafast", "superfast", "veryfast", "faster", "fast",
@@ -56,17 +64,24 @@ NVENC_OPTIONS = {
 # Without a ceiling, hevc_nvenc with multipass and uhq caps a 4K encode near
 # 21 Mbps and ignores CQ (measured in FlashVSR+); 80 Mbps leaves CQ 16 free.
 HEVC_NVENC_RATE_LIMIT = {"maxrate": "80M", "bufsize": "160M"}
-# lp (parallelism) sets how much memory SVT-AV1 reserves: automatic is 6 with 32 CPU
-# threads, 20 GiB at 4K; 5 takes 12 GiB and FlashVSR+ measured the same output, 5% slower.
+# More bits for low-contrast blocks (FlashVSR+'s choice), and parallelism level 5: the
+# same output as 6 (SVT-AV1's choice with 32 CPU threads) at about 5% less speed and
+# about half the memory (see VideoEncoder.cpu_memory).
 SVTAV1_PARAMS = {"enable-variance-boost": "1", "lp": "5"}
-# The memory with other values of lp, relative to 5 (measured at 1080p and 4K).
-SVTAV1_LP_MEMORY = {1: 0.27, 2: 0.4, 3: 0.55, 4: 0.8, 5: 1.0}
-SVTAV1_LP_MEMORY_MAX = 1.8  # 6 and higher, and 0 (automatic)
+# The CPU memory SVT-AV1 reserves, 10-bit with lp 5: 0.4 GiB plus this many GiB per
+# million pixels, by preset (up to the first number). Measured with PyAV 19.1 from 540p
+# to 4K, over the 150 frames after which it grows no more: 9.4 GiB at 4K with preset 6.
+SVTAV1_MEMORY_PER_MEGAPIXEL = ((2, 1.45), (5, 1.3), (7, 1.09), (13, 0.75))
+# Relative to lp 5; 6 and higher, and 0 (automatic: 6 with 32 CPU threads), take 1.8
+# times as much. 8-bit takes 0.68 times as much as 10-bit.
+SVTAV1_LP_MEMORY = {1: 0.31, 2: 0.43, 3: 0.55, 4: 0.78, 5: 1.0}
+SVTAV1_LP_MEMORY_MAX = 1.8
 # FFV1 version 3: range coder with the large context model, every frame a
 # keyframe, 24 slices encoded in parallel, each with a CRC.
 FFV1_OPTIONS = {"level": "3", "coder": "1", "context": "1", "g": "1", "slices": "24", "slicecrc": "1"}
 
 CONTAINER_FORMATS = {".mp4": "mp4", ".mov": "mov", ".mkv": "matroska"}
+_AV1_CONTAINERS = (".mp4", ".mkv")  # FFmpeg writes no AV1 to .mov
 
 # Accepted --video-pix-fmt names -> the encoder's own pixel format.
 _X26X_FORMATS = {
@@ -100,7 +115,7 @@ class CodecSpec:
 CODECS = {
     "libx264": CodecSpec(
         "x264", {**_X26X_FORMATS, "yuv444p": "yuv444p"}, "yuv420p",
-        X26X_PRESETS, "medium", 18.0, tunes=X264_TUNES, tune="none",
+        X26X_PRESETS, X264_PRESET, 18.0, tunes=X264_TUNES, tune="none",
         params_option="x264-params", min_threads=0,
     ),
     "libx265": CodecSpec(
@@ -121,18 +136,19 @@ CODECS = {
     "av1_nvenc": CodecSpec(
         "nvenc", _NVENC_10BIT_FORMATS, "yuv420p10le", NVENC_PRESETS, "p5", 26.0,
         max_quality=63, tunes=NVENC_TUNES, tune="hq", options=NVENC_OPTIONS,
+        containers=_AV1_CONTAINERS,
     ),
-    # AV1 on the CPU: CRF 0-63, 4:2:0 only. FFmpeg writes no AV1 to .mov.
+    # AV1 on the CPU: whole CRF 0-63, 4:2:0 only.
     "libsvtav1": CodecSpec(
         "svtav1", {"yuv420p": "yuv420p", "yuv420p10le": "yuv420p10le"}, "yuv420p10le",
         SVTAV1_PRESETS, "6", 25.0, max_quality=63, whole_quality=True,
         tunes=tuple(SVTAV1_TUNE_IDS), tune="vq",
-        params_option="svtav1-params", params=SVTAV1_PARAMS, containers=(".mp4", ".mkv"),
+        params_option="svtav1-params", params=SVTAV1_PARAMS, containers=_AV1_CONTAINERS,
     ),
-    # Lossless, intra-only; Matroska only.
+    # Lossless, intra-only; Matroska, or MP4 (FFmpeg 8.0 and newer write FFV1 into it).
     "ffv1": CodecSpec(
         "ffv1", {**_X26X_FORMATS, "yuv444p": "yuv444p"}, "yuv420p10le",
-        options=FFV1_OPTIONS, containers=(".mkv",), min_threads=0,
+        options=FFV1_OPTIONS, containers=(".mkv", ".mp4"), min_threads=0,
     ),
 }
 VIDEO_CODECS = tuple(CODECS)
@@ -140,19 +156,20 @@ DEFAULT_VIDEO_CODEC = "libx264"
 PIXEL_FORMATS = tuple(dict.fromkeys(name for spec in CODECS.values() for name in spec.pixel_formats))
 PRESETS = X26X_PRESETS + NVENC_PRESETS + SVTAV1_PRESETS
 TUNES = tuple(dict.fromkeys(name for spec in CODECS.values() for name in spec.tunes))
+# The longest side NVENC opens (RTX 40).
+NVENC_MAX_SIDE = {"h264_nvenc": 4096, "hevc_nvenc": 8192, "av1_nvenc": 8192}
 # What FFmpeg's encoders say, as a warning only, about parameters they then ignore.
 _IGNORED_PARAMETER = re.compile("Unknown option|Invalid value for|Error parsing option")
 
 
 def _quiet_svtav1():
     """Keep SVT-AV1's warnings and errors but not the 20 lines it prints whenever it
-    opens. A SVT_LOG set by the user wins."""
-    if "SVT_LOG" in os.environ:
-        return
-    os.environ["SVT_LOG"] = "2"
+    opens, piece by piece, which could land inside a progress line where stdout and
+    stderr share a pipe. A SVT_LOG set by the user wins."""
+    level = os.environ.setdefault("SVT_LOG", "2")
     if os.name == "nt":
         # PyAV's library reads the environment of another C runtime than Python's.
-        ctypes.CDLL("msvcrt")._putenv(b"SVT_LOG=2")
+        ctypes.CDLL("msvcrt")._putenv(f"SVT_LOG={level}".encode())
 
 
 @cache
@@ -214,7 +231,7 @@ def add_video_encoder_args(parser):
     group.add_argument(
         "--video-codec", choices=VIDEO_CODECS, default=DEFAULT_VIDEO_CODEC,
         help="CPU libx264 / libx265 / libsvtav1, GPU hevc_nvenc / h264_nvenc / av1_nvenc "
-        "(RTX 40 series and newer), or lossless ffv1 (.mkv output only) "
+        "(RTX 40 series and newer), or lossless ffv1 (.mkv or .mp4 output; AV1 not .mov) "
         f"(default: {DEFAULT_VIDEO_CODEC})",
     )
     group.add_argument(
@@ -289,12 +306,19 @@ class VideoEncoder:
         )
 
     def for_size(self, height, width):
-        """This encoder for the output size, checked against it."""
+        """This encoder for the output size, checked against it (else found out only
+        after the models load and the first frames are done)."""
+        limit = NVENC_MAX_SIDE.get(self.codec)
+        if limit is not None and max(height, width) > limit:
+            raise ValueError(
+                f"{self.codec} encodes at most {limit} pixels per side; the output is "
+                f"{width}x{height}."
+            )
         encoder = replace(self, odd_size=bool(height % 2 or width % 2))
         if encoder.odd_size and "444" not in encoder.resolved_pixel_format:
             raise ValueError(
                 f"A {width}x{height} output (odd size) needs a 4:4:4 pixel format, which "
-                f"{self.codec} was not given or does not have; change --scale, "
+                f"{self.codec} was not given or does not have; change the output size, "
                 "--video-pix-fmt or --video-codec."
             )
         return encoder
@@ -323,6 +347,11 @@ class VideoEncoder:
             "svtav1": self.svtav1_params, "nvenc": self.nvenc_options,
         }
         return texts.get(self.spec.family, "").strip()
+
+    @property
+    def lossless(self):
+        """FFV1, or NVENC's lossless tune (from --video-tune or --nvenc-options)."""
+        return self.spec.quality is None or self.options().get("tune") == "lossless"
 
     @property
     def resolved_pixel_format(self):
@@ -386,12 +415,19 @@ class VideoEncoder:
             )
 
     def cpu_memory(self, height, width):
-        """Bytes of CPU memory the encoder reserves, where that is a lot. SVT-AV1 with
-        lp=5 took 1.6 GiB at 720p, 3.5 at 1080p and 12.2 at 4K, however long the video."""
+        """Bytes of CPU memory the encoder reserves when it opens, however long the
+        video, where that is a lot (SVT-AV1), else 0. About 2/3 of it gets used."""
         if self.spec.family != "svtav1":
             return 0
-        scale = SVTAV1_LP_MEMORY.get(int(self.params()["lp"]), SVTAV1_LP_MEMORY_MAX)
-        return int(scale * (0.5 + 1.45 * height * width / 1e6) * 2**30)
+        preset = int(self.resolved_preset)
+        per_megapixel = next(
+            value for last, value in SVTAV1_MEMORY_PER_MEGAPIXEL if preset <= last
+        )
+        level = self.params()["lp"]
+        scale = SVTAV1_LP_MEMORY.get(int(level) if level.isdecimal() else 0, SVTAV1_LP_MEMORY_MAX)
+        if not self.high_bit_depth:
+            scale *= 0.7
+        return int((0.4 + per_megapixel * height * width / 1e6) * scale * 2**30)
 
     def params(self):
         """The "key=value" parameters: the built-in ones, then the extra ones, which win."""
@@ -455,7 +491,8 @@ class VideoEncoder:
         av.logging.set_level(av.logging.WARNING)
         av.logging.set_skip_repeated(False)
         try:
-            with av.logging.Capture() as logs:
+            with av.logging.Capture() as logs, warnings.catch_warnings():
+                warnings.simplefilter("ignore")  # PyAV's on unused options: checked below
                 try:
                     self.configure(context, 256, 256)
                     if self.spec.family == "x265":  # x265 warns about the small size
@@ -489,13 +526,13 @@ class VideoEncoder:
         parts = [self.codec]
         if self.spec.preset is not None:
             parts.append(self.resolved_preset)
-        if self.resolved_tune not in (None, "none"):
+        if self.resolved_tune not in (None, "none", "lossless"):
             parts.append(self.resolved_tune)
-        if self.spec.quality is not None:
+        if self.lossless:
+            parts.append("lossless")
+        else:
             name = "cq" if self.spec.family == "nvenc" else "crf"
             parts.append(f"{name} {self.resolved_quality:g}")
-        else:
-            parts.append("lossless")
         parts.append(self.resolved_pixel_format)
         if self.threads is not None:
             parts.append(f"threads {self.threads}")
