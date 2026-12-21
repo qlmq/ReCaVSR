@@ -129,9 +129,23 @@ The output is `.mp4`, `.mov` or `.mkv`, tagged BT.709 limited range.
 The table shows each codec's defaults. With an odd output width or height the default
 pixel format is 4:4:4; `hevc_nvenc`, `av1_nvenc` and `libsvtav1` cannot write such sizes.
 
+More encoder options:
+
+- `--video-tune`: a tune of the codec, such as `film` or `grain` for `libx264`, `hq` or
+  `uhq` for NVENC, `vq` or `psnr` for `libsvtav1` (`--help` lists them). With `libx265`,
+  the built-in parameters override all that `psnr`, `ssim` and `animation` set.
+- `--video-threads`: the thread pool of `libx265`, or the threads of `libx264` and `ffv1`.
+- `--x265-params`, `--x264-params`, `--svtav1-params`: more parameters as
+  `key=value:key=value`. They override the built-in ones, which are those of FlashVSR+.
+- `--nvenc-options="-rc-lookahead 48 -cq 18"`: more FFmpeg options for the NVENC encoders
+  (with the equals sign). The tune `uhq` needs at least 4 B-frames (`-bf`).
+
+A test encode before the models load reports options that the encoder does not accept.
+
 `libsvtav1` encodes AV1 on the CPU. It reserves about 3.5 GiB of memory at 1080p and 12 GiB
 at 4K, and still holds many frames when the last block is done: writing them took 13
 seconds at 1080p and 40 at 4K with preset 2, 3 and 8 with preset 6 (32 CPU threads).
+`--svtav1-params lp=2` reserves about 60% less, and is slower.
 
 The input's color matrix and range follow its tags; untagged video is read as BT.709 from
 720 lines up and as BT.601 below. HDR input is processed as SDR, with a warning.
