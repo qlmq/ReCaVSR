@@ -1,10 +1,12 @@
 # Modified in this fork (2026-12-21): blocks are assembled from a stream of frames and
-# moved to the GPU piece by piece; reading and writing videos moved to media.py.
+# moved to the GPU piece by piece; reading and writing videos moved to media.py; an
+# output size can come from its height.
 """Output size and blockwise model input."""
 
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 
 import cv2
 import torch
@@ -38,6 +40,13 @@ def scaled_size(height, width, scale=4.0):
     if min(result) < 1:
         raise ValueError("Scale produces an empty output dimension.")
     return result
+
+
+def size_for_height(info, height):
+    """(height, width) with the input's display aspect ratio in square pixels; the
+    width is even."""
+    width = Fraction(height * info.width, info.height) * info.pixel_aspect
+    return height, max(2, 2 * math.floor(width / 2 + Fraction(1, 2)))
 
 
 def enlarge_frames(frames, height, width, *, keep_input=False):

@@ -2,7 +2,8 @@
 # memory, output codec and pixel format options, color-managed input and output,
 # --progress-json events and "cancel" on stdin, and streaming of the DiT blocks' weights
 # from CPU memory (--dit-offload-blocks) so that 4K output fits on a 16 GB GPU; INT8
-# linear layers and attention in the DiT (--dit-linear, --dit-attention).
+# linear layers and attention in the DiT (--dit-linear, --dit-attention); --height, and
+# torch.compile by default only where it saves time.
 """Offline, single-GPU, streaming ReCaVSR inference."""
 
 from __future__ import annotations
@@ -64,6 +65,7 @@ from recavsr_infer.video import (
     enlarge_frames,
     quantize_rgb,
     scaled_size,
+    size_for_height,
     validate_scale,
 )
 from recavsr_infer.weights import block_profile, load_model, validate_package
@@ -100,11 +102,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=Path,
         help="Output video: .mp4, .mov or .mkv (.mkv only for --video-codec ffv1).",
     )
-    parser.add_argument(
+    size = parser.add_mutually_exclusive_group()
+    size.add_argument(
         "--scale",
         type=float,
         default=4.0,
         help="Spatial SR scale (default: 4). Positive decimals supported; dimensions round half-up.",
+    )
+    size.add_argument(
+        "--height",
+        type=int,
+        help="Output height instead of a scale, such as 1080 or 2160. The width follows "
+        "the input's display aspect ratio, rounded to an even number.",
     )
     parser.add_argument(
         "--color-fix",
@@ -148,8 +157,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--compile-blocks",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Compile DiT blocks with torch.compile (default: enabled, except with "
-        "--dit-linear int8 or --dit-attention int8, which do not support it).",
+        help="Compile DiT blocks with torch.compile (default: if the video is long enough "
+        "for its size to make up for the slower start, and never with --dit-linear int8 "
+        "or --dit-attention int8, which do not support it).",
     )
     parser.add_argument(
         "--compile-decoder",
@@ -205,10 +215,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error(
             "--compile-blocks does not go with --dit-linear int8 or --dit-attention int8."
         )
-    if args.compile_blocks is None:
+    # What is still None after this is up to compile_pays, once the size is known.
+    if args.compile_blocks is None and (int8 or args.compile_mode != "default"):
         args.compile_blocks = not int8
-    if args.compile_decoder is None:
-        args.compile_decoder = not int8
+    if args.compile_decoder is None and int8:
+        args.compile_decoder = False
     if args.channels_last_decoder is None:
         args.channels_last_decoder = args.decoder == "wan"
     if args.decoder == "flashdecoder":
@@ -220,7 +231,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--decoder-checkpoint only applies to flashdecoder.")
 
     try:
-        args.scale = validate_scale(args.scale)
+        if args.height is None:
+            args.scale = validate_scale(args.scale)
+        elif args.height < 1:
+            raise ValueError("--height must be positive.")
+        else:
+            args.scale = None
     except ValueError as error:
         parser.error(str(error))
     if min(args.window) < 1:
@@ -314,6 +330,16 @@ def output_frames(decoded, items, lq, offset, args, encoder):
         yield quantize_rgb(decoded[0, :, index], white, dtype)
 
 
+def compile_pays(frames, height, width):
+    """Whether torch.compile makes the whole run shorter (RTX 4070 Ti Super, with its
+    cache filled): it takes about 33 s longer to start, and saves 0.08 s per block of 8
+    frames at 1080p and 0.55 s at 4K. That is from about 3,300 and 460 frames on."""
+    if frames is None:
+        return True  # unknown length: probably not a short clip
+    saved = 0.08 * (height * width / (1080 * 1920)) ** 1.4
+    return frames / BODY_RGB_FRAMES * saved > 33
+
+
 def plan_memory(args, height, width, encoder, device):
     """Which part of the DiT stays in CPU memory, from the free GPU memory."""
     validate_package(args.model_dir)
@@ -357,7 +383,10 @@ def main(args) -> None:
     if device.index is not None and device.index >= torch.cuda.device_count():
         raise ValueError(f"CUDA device index is out of range: {device.index}")
     info = probe_input(args.input, args.fps)
-    height, width = scaled_size(info.height, info.width, args.scale)
+    if args.height is None:
+        height, width = scaled_size(info.height, info.width, args.scale)
+    else:
+        height, width = size_for_height(info, args.height)
     encoder = VideoEncoder.from_args(args).for_size(height, width)
     encoder.preflight(info.rate)
     print_line(f"Encoder: {encoder.describe()}, BT.709 limited range")
@@ -382,6 +411,19 @@ def main(args) -> None:
         total_frames=total,
         total_exact=exact,
     )
+    if None in (args.compile_blocks, args.compile_decoder):
+        pays = compile_pays(total, height, width)
+        if args.compile_blocks is None:
+            args.compile_blocks = pays
+        if args.compile_decoder is None:
+            args.compile_decoder = pays
+    compiled = [
+        name
+        for name, on in (("DiT", args.compile_blocks), ("decoder", args.compile_decoder))
+        if on
+    ]
+    print_line(f"Output size: {width}x{height}")
+    print_line(f"torch.compile: {' and '.join(compiled) or 'off'}")
     plan = plan_memory(args, height, width, encoder, device)
     report_path = args.output.with_suffix(args.output.suffix + ".json")
     # Only the blocks in flight are in memory: frames are decoded and enlarged ahead
@@ -493,7 +535,7 @@ def main(args) -> None:
                     "frame_count": writer.frames,
                     "height": height,
                     "width": width,
-                    "scale": args.scale,
+                    "scale": height / info.height if args.scale is None else args.scale,
                     "decoder_source": getattr(
                         vae,
                         "decoder_source",

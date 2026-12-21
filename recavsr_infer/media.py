@@ -68,11 +68,13 @@ class InputInfo:
     height: int
     width: int
     rate: Fraction
+    pixel_aspect: Fraction = Fraction(1)  # a pixel's width / height
 
 
 def probe_input(path, fps=None) -> InputInfo:
     """Size and frame rate; ``fps`` changes playback, not sampling."""
     path = Path(path)
+    aspect = None
     if path.is_dir():
         height, width = _read_image(_image_paths(path)[0]).shape[:2]
         rate = Fraction(str(fps or DEFAULT_IMAGE_FPS))
@@ -81,11 +83,12 @@ def probe_input(path, fps=None) -> InputInfo:
             stream = _video_stream(container, path)
             height, width = stream.codec_context.height, stream.codec_context.width
             rate = Fraction(str(fps)) if fps else stream.average_rate
+            aspect = stream.sample_aspect_ratio
         if rate is None:
             raise ValueError("Input has no average frame rate; provide --fps.")
     if min(height, width) < 1 or rate <= 0:
         raise ValueError("Input must have a frame size and a positive frame rate.")
-    return InputInfo(height, width, Fraction(rate))
+    return InputInfo(height, width, Fraction(rate), Fraction(aspect or 1))
 
 
 class FrameCount:

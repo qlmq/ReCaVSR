@@ -62,7 +62,8 @@ before running these commands.
      --frames 31
    ```
 
-The first run may take longer because compilation is enabled by default. To
+Long videos are compiled by default, which makes the first run at an output size take
+minutes longer. `--no-compile-blocks --no-compile-decoder` turns that off. To
 process the full demo, omit `--frames` and choose a new `--output` path; the
 script does not overwrite existing results.
 
@@ -92,6 +93,8 @@ uvx hf download kopper/ReCaVSR vae.safetensors --local-dir checkpoints
 ## Inference Options
 
 - `--scale 2` or `--scale 1.5` changes the spatial upscaling factor.
+- `--height 1080` or `--height 2160` sets the output height instead. The width follows the
+  input's display aspect ratio, also for videos whose pixels are not square (DVDs).
 - `--device cuda:1` selects a different GPU.
 - `--color-fix wavelet` or `--color-fix adain` enables color correction.
 - `--model-dir /path/to/checkpoints` selects another model directory.
@@ -101,9 +104,10 @@ uvx hf download kopper/ReCaVSR vae.safetensors --local-dir checkpoints
   3 GiB less GPU memory at 1080p. The output changes slightly (39–46 dB PSNR against the
   default on three clips; against the ground truth, PSNR fell by at most 0.05 dB). They
   turn compilation off, so the first block also starts sooner.
-- `--no-compile-blocks --no-compile-decoder` disables compilation. That starts about 35
-  seconds faster and runs slower: at 1080p it wins below roughly 3,000 frames, at 4K below
-  roughly 400. Its output is also the same on every run; compiled runs differ slightly from
+- `--compile-blocks` and `--compile-decoder` (or `--no-...`) turn `torch.compile` on or off.
+  By default it is used where it makes the whole run shorter: it starts about 35 seconds
+  later and then runs 10–15% faster, which pays from about 3,300 frames at 1080p and 470 at
+  4K. Without it, the output is the same on every run; compiled runs differ slightly from
   each other.
 - `--dit-offload-blocks` and `--dit-offload-kv` keep part of the transformer in CPU memory
   without changing the output. The default, `auto`, chooses from the free GPU memory.
