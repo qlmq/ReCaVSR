@@ -100,7 +100,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--output",
         required=True,
         type=Path,
-        help="Output video: .mp4, .mov or .mkv (.mkv only for --video-codec ffv1).",
+        help="Output video: .mp4, .mov or .mkv (.mkv only for --video-codec ffv1, "
+        "no .mov for libsvtav1).",
     )
     size = parser.add_mutually_exclusive_group()
     size.add_argument(
@@ -366,7 +367,7 @@ def plan_memory(args, height, width, encoder, device):
         kv=kv,
     )
     print_line(f"Memory: {plan.describe()}")
-    plan.check_cpu_memory(reserve)
+    plan.check_cpu_memory(reserve, encoder.cpu_memory(height, width))
     return plan
 
 
@@ -605,4 +606,6 @@ if __name__ == "__main__":
         main(arguments)
     except KeyboardInterrupt:
         print_line("\nCanceled", sys.stderr)
-        raise SystemExit(CANCELED_EXIT_CODE) from None
+        # The temporary file is gone. Skip the interpreter's cleanup, which would wait for
+        # the encoder: SVT-AV1 takes 12 s to stop at 4K.
+        os._exit(CANCELED_EXIT_CODE)

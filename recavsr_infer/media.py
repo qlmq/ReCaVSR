@@ -256,7 +256,9 @@ class VideoWriter:
     encoder works while the model computes the next block. ``write`` hands
     frames over through a queue about one block long and raises the thread's
     error, if it had one. Every wait has a short timeout, so Ctrl+C (and
-    "cancel") interrupts it on Windows too.
+    "cancel") interrupts it on Windows too. The thread also writes what the encoder still
+    holds at the end: SVT-AV1 is busy with that for tens of seconds at 4K, up to 10 s of it
+    in one call. An error or a cancel does not wait for such a call to return.
 
     A frame is copied into a reused page-locked buffer on a separate
     stream, without waiting for the GPU: the thread waits for the copy, so the
@@ -264,6 +266,7 @@ class VideoWriter:
     """
 
     QUEUE_FRAMES = 8
+    STOP_SECONDS = 1  # how long to wait for the thread after an error or a cancel
 
     def __init__(self, path, rate, encoder):
         self.path, self.rate, self.encoder = Path(path), Fraction(rate), encoder
@@ -274,6 +277,7 @@ class VideoWriter:
         self.error = None
         self.queue = queue.Queue(maxsize=self.QUEUE_FRAMES)
         self.stop = threading.Event()
+        self.container_lock = threading.Lock()  # the thread uses it, __exit__ closes it
         self.thread = None
         self.copy_stream = None
         self.buffers = None  # free page-locked buffers
@@ -354,6 +358,8 @@ class VideoWriter:
                 except queue.Empty:
                     continue
                 if item is None:
+                    if self.stream is not None:
+                        self._mux(self.stream.encode_lazy(None))
                     return
                 buffer, copied = item
                 copied.synchronize()
@@ -365,18 +371,28 @@ class VideoWriter:
     def _encode(self, rgb):
         height, width = rgb.shape[:2]
         if self.stream is None:
-            self.stream = self.container.add_stream(self.encoder.codec, rate=self.rate)
-            self.encoder.configure(self.stream.codec_context, width, height)
+            with self.container_lock:
+                if self.stop.is_set():
+                    return
+                stream = self.container.add_stream(self.encoder.codec, rate=self.rate)
+            self.encoder.configure(stream.codec_context, width, height)
             if self.encoder.hevc and self.path.suffix.lower() in (".mp4", ".mov"):
-                self.stream.codec_context.codec_tag = "hvc1"  # for Apple players
+                stream.codec_context.codec_tag = "hvc1"  # for Apple players
+            self.stream = stream
         yuv = self.to_yuv(rgb)
         # The filter graph's frames carry its 1/1000 time base: number them in
         # the encoder's, 1/fps (add_stream's rate), instead.
         yuv.time_base = 1 / self.rate
         yuv.pts = self.encoded
-        for packet in self.stream.encode(yuv):
-            self.container.mux(packet)
+        self._mux(self.stream.encode(yuv))
         self.encoded += 1
+
+    def _mux(self, packets):
+        for packet in packets:
+            with self.container_lock:
+                if self.stop.is_set():
+                    return
+                self.container.mux(packet)
 
     def _join(self):
         while self.thread is not None and self.thread.is_alive():
@@ -389,19 +405,19 @@ class VideoWriter:
         self._raise_error()
         if self.stream is None:
             raise ValueError("Cannot write an empty video.")
-        for packet in self.stream.encode():
-            self.container.mux(packet)
         container, self.container = self.container, None
         container.close()
         publish(self.temporary, self.path)
 
     def __exit__(self, exc_type, exc, traceback):
-        # After an error or a cancel: stop the thread after its current frame.
+        # After an error or a cancel the thread stops after its current frame, but it may
+        # be in a long call of the encoder. Once stop is set it leaves the container alone.
         self.stop.set()
-        self._join()
+        self.thread.join(timeout=self.STOP_SECONDS)
         try:
-            if self.container is not None:
-                self.container.close()
+            with self.container_lock:
+                if self.container is not None:
+                    self.container.close()
         except Exception:
             if exc_type is None:
                 raise

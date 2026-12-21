@@ -11,6 +11,8 @@ width or height, which 4:2:0 cannot hold).
 
 from __future__ import annotations
 
+import ctypes
+import os
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
@@ -25,6 +27,7 @@ X26X_PRESETS = (
     "medium", "slow", "slower", "veryslow", "placebo",
 )
 NVENC_PRESETS = ("p1", "p2", "p3", "p4", "p5", "p6", "p7")
+SVTAV1_PRESETS = tuple(str(preset) for preset in range(14))  # 0 is the slowest
 
 # Constant-quality NVENC: VBR with CQ and no bitrate target, a full-resolution
 # second pass, spatial and temporal AQ, 20 frames of lookahead, and four
@@ -37,6 +40,10 @@ NVENC_OPTIONS = {
 # Without a ceiling, hevc_nvenc with multipass and uhq caps a 4K encode near
 # 21 Mbps and ignores CQ (measured in FlashVSR+); 80 Mbps leaves CQ 16 free.
 HEVC_NVENC_RATE_LIMIT = {"maxrate": "80M", "bufsize": "160M"}
+# tune 0 is VQ (visual quality). lp (parallelism) sets how much memory SVT-AV1 reserves:
+# automatic is 6 with 32 CPU threads, 20 GiB at 4K; 5 takes 12 GiB and FlashVSR+ measured
+# the same output, 5% slower.
+SVTAV1_OPTIONS = {"svtav1-params": "tune=0:enable-variance-boost=1:lp=5"}
 # FFV1 version 3: range coder with the large context model, every frame a
 # keyframe, 24 slices encoded in parallel, each with a CRC.
 FFV1_OPTIONS = {"level": "3", "coder": "1", "context": "1", "g": "1", "slices": "24", "slicecrc": "1"}
@@ -55,13 +62,14 @@ _NVENC_10BIT_FORMATS = {"yuv420p": "yuv420p", "yuv420p10le": "p010le"}
 class CodecSpec:
     """What one --video-codec accepts and defaults to."""
 
-    family: str  # x264 | x265 | nvenc | ffv1
+    family: str  # x264 | x265 | nvenc | svtav1 | ffv1
     pixel_formats: dict[str, str]
     pixel_format: str
     presets: tuple[str, ...] = ()
     preset: str | None = None  # None: no presets (FFV1)
     quality: float | None = None  # CRF or CQ; None: lossless (FFV1)
     max_quality: int = 51
+    whole_quality: bool = False  # the encoder takes no fractions
     tune: str | None = None
     options: dict[str, str] = field(default_factory=dict)
     threads: int = 0  # 0: automatic
@@ -91,6 +99,12 @@ CODECS = {
         "nvenc", _NVENC_10BIT_FORMATS, "yuv420p10le", NVENC_PRESETS, "p7", 20.0,
         max_quality=63, tune="uhq", options=NVENC_OPTIONS,
     ),
+    # AV1 on the CPU: CRF 0-63, 4:2:0 only. FFmpeg writes no AV1 to .mov.
+    "libsvtav1": CodecSpec(
+        "svtav1", {"yuv420p": "yuv420p", "yuv420p10le": "yuv420p10le"}, "yuv420p10le",
+        SVTAV1_PRESETS, "2", 16.0, max_quality=63, whole_quality=True,
+        options=SVTAV1_OPTIONS, containers=(".mp4", ".mkv"),
+    ),
     # Lossless, intra-only; Matroska only.
     "ffv1": CodecSpec(
         "ffv1", {**_X26X_FORMATS, "yuv444p": "yuv444p"}, "yuv420p10le",
@@ -100,7 +114,18 @@ CODECS = {
 VIDEO_CODECS = tuple(CODECS)
 DEFAULT_VIDEO_CODEC = "libx264"
 PIXEL_FORMATS = tuple(dict.fromkeys(name for spec in CODECS.values() for name in spec.pixel_formats))
-PRESETS = X26X_PRESETS + NVENC_PRESETS
+PRESETS = X26X_PRESETS + NVENC_PRESETS + SVTAV1_PRESETS
+
+
+def _quiet_svtav1():
+    """Keep SVT-AV1's warnings and errors but not the 20 lines it prints whenever it
+    opens. A SVT_LOG set by the user wins."""
+    if "SVT_LOG" in os.environ:
+        return
+    os.environ["SVT_LOG"] = "2"
+    if os.name == "nt":
+        # PyAV's library reads the environment of another C runtime than Python's.
+        ctypes.CDLL("msvcrt")._putenv(b"SVT_LOG=2")
 
 
 def _per_codec(key):
@@ -116,17 +141,20 @@ def add_video_encoder_args(parser):
     group = parser.add_argument_group("output video encoding")
     group.add_argument(
         "--video-codec", choices=VIDEO_CODECS, default=DEFAULT_VIDEO_CODEC,
-        help="CPU libx264 / libx265, GPU hevc_nvenc / h264_nvenc / av1_nvenc (RTX 40 series "
-        f"and newer), or lossless ffv1 (.mkv output only) (default: {DEFAULT_VIDEO_CODEC})",
+        help="CPU libx264 / libx265 / libsvtav1, GPU hevc_nvenc / h264_nvenc / av1_nvenc "
+        "(RTX 40 series and newer), or lossless ffv1 (.mkv output only) "
+        f"(default: {DEFAULT_VIDEO_CODEC})",
     )
     group.add_argument(
         "--video-preset", choices=PRESETS,
-        help="ultrafast-placebo for x264 / x265, p1-p7 for NVENC; not for ffv1 "
+        help="ultrafast-placebo for x264 / x265, p1-p7 for NVENC, 0-13 (0 is "
+        "the slowest) for libsvtav1; not for ffv1 "
         f"(default: {_per_codec('preset')})",
     )
     group.add_argument(
         "--video-quality", type=float,
-        help="CRF for x264 / x265, CQ for NVENC (0-51, av1_nvenc 0-63); lower is higher "
+        help="CRF for x264 / x265 / libsvtav1, CQ for NVENC (0-51, av1_nvenc 0-63, "
+        "libsvtav1 0-63 without fractions); lower is higher "
         f"quality; not for ffv1 (default: {_per_codec('quality')})",
     )
     group.add_argument(
@@ -211,11 +239,20 @@ class VideoEncoder:
                 raise ValueError(f"--video-quality is not for {self.codec} (lossless).")
             if not 0 <= self.quality <= spec.max_quality:
                 raise ValueError(f"--video-quality for {self.codec} must be 0-{spec.max_quality}.")
+            if spec.whole_quality and self.quality != int(self.quality):
+                raise ValueError(f"--video-quality for {self.codec} must be a whole number.")
         if self.pixel_format is not None and self.pixel_format not in spec.pixel_formats:
             raise ValueError(
                 f"--video-pix-fmt {self.pixel_format} is not for {self.codec}; "
                 f"choose {' / '.join(spec.pixel_formats)}."
             )
+
+    def cpu_memory(self, height, width):
+        """Bytes of CPU memory the encoder reserves, where that is a lot. SVT-AV1 with
+        lp=5 took 1.6 GiB at 720p, 3.5 at 1080p and 12.2 at 4K, however long the video."""
+        if self.spec.family != "svtav1":
+            return 0
+        return int((0.5 + 1.45 * height * width / 1e6) * 2**30)
 
     def options(self):
         spec = self.spec
@@ -224,7 +261,7 @@ class VideoEncoder:
             options["preset"] = self.resolved_preset
         if spec.tune is not None:
             options["tune"] = spec.tune
-        if spec.family in ("x264", "x265"):
+        if spec.family in ("x264", "x265", "svtav1"):
             options["crf"] = f"{self.resolved_quality:g}"
         elif spec.family == "nvenc":
             options["cq"] = f"{self.resolved_quality:g}"
@@ -232,6 +269,8 @@ class VideoEncoder:
 
     def configure(self, context, width, height):
         """Set up a video CodecContext (a stream's) for frames of this size."""
+        if self.spec.family == "svtav1":
+            _quiet_svtav1()
         context.width, context.height = width, height
         context.pix_fmt = self.encoder_pixel_format
         context.options = self.options()

@@ -254,24 +254,34 @@ class OffloadPlan:
     free: int  # GPU memory free before loading, bytes
     pinned: int  # page-locked CPU memory, bytes
 
-    def check_cpu_memory(self, reserve=0):
-        """MemoryError if the plan (and ``reserve`` for NVENC) cannot fit."""
+    def check_cpu_memory(self, reserve=0, encoder=0):
+        """MemoryError if the plan cannot fit, with ``reserve`` GPU memory for NVENC or
+        ``encoder`` CPU memory for an encoder there (it touches about 2/3 of it)."""
         ram, commit = available_memory()
         pinned = 1.1 * self.pinned
-        needed = pinned + 2 * GIB
-        if self.pinned and ram is not None and needed > ram:
+        needed = pinned + 2 * GIB + 2 * encoder / 3
+        if (self.pinned or encoder) and ram is not None and needed > ram:
+            what = " and ".join(
+                name
+                for name, size in (
+                    ("keeping part of the DiT in CPU memory", self.pinned),
+                    ("the video encoder", encoder),
+                )
+                if size
+            )
             raise MemoryError(
-                f"Keeping part of the DiT in CPU memory needs {needed / GIB:.1f} GiB of "
-                f"RAM; {ram / GIB:.1f} GiB is available."
+                f"This run needs {needed / GIB:.1f} GiB of RAM for {what}; "
+                f"{ram / GIB:.1f} GiB is available."
             )
         # The GPU memory counts, with what PyTorch's allocator keeps unused (up to 40%),
         # and so do Python, the frames and compiling.
-        needed = pinned + min(1.4 * self.peak, self.free) + reserve + 8 * GIB
+        needed = pinned + min(1.4 * self.peak, self.free) + reserve + encoder + 8 * GIB
         if commit is not None and needed > commit:
+            video = f", {encoder / GIB:.0f} GiB for the video encoder" if encoder else ""
             raise MemoryError(
                 f"This run needs about {needed / GIB:.0f} GiB of virtual memory (RAM and "
-                f"page file, GPU memory included); {commit / GIB:.1f} GiB is available. "
-                "Close other programs or enlarge the page file."
+                f"page file, GPU memory included{video}); {commit / GIB:.1f} GiB is "
+                "available. Close other programs or enlarge the page file."
             )
 
     def describe(self):

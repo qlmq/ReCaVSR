@@ -123,10 +123,15 @@ The output is `.mp4`, `.mov` or `.mkv`, tagged BT.709 limited range.
 | `hevc_nvenc` | `p7` | CQ 16 | `yuv420p10le` |
 | `h264_nvenc` | `p7` | CQ 16 | `yuv420p` |
 | `av1_nvenc` | `p7` | CQ 20 | `yuv420p10le` |
+| `libsvtav1` (`.mp4` and `.mkv` only) | `2` (0–13, 0 is the slowest) | CRF 16 (0–63, whole numbers) | `yuv420p10le` |
 | `ffv1` (lossless, `.mkv` only) | – | – | `yuv420p10le` |
 
 The table shows each codec's defaults. With an odd output width or height the default
-pixel format is 4:4:4; `hevc_nvenc` and `av1_nvenc` cannot write such sizes.
+pixel format is 4:4:4; `hevc_nvenc`, `av1_nvenc` and `libsvtav1` cannot write such sizes.
+
+`libsvtav1` encodes AV1 on the CPU. It reserves about 3.5 GiB of memory at 1080p and 12 GiB
+at 4K, and still holds many frames when the last block is done: writing them took 13
+seconds at 1080p and 40 at 4K with preset 2, 3 and 8 with preset 6 (32 CPU threads).
 
 The input's color matrix and range follow its tags; untagged video is read as BT.709 from
 720 lines up and as BT.601 below. HDR input is processed as SDR, with a warning.
