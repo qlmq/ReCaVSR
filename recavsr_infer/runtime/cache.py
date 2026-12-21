@@ -1,5 +1,5 @@
 # Modified in this fork (2026-12-21): the storage can be in page-locked CPU memory, copied
-# to the GPU by BlockStreamer (offload.py).
+# to the GPU by BlockStreamer (offload.py), and values may be FP16 beside BF16 keys.
 """Fixed-storage KV retention; logical recent/anchor choices match ReCaVSR."""
 
 from __future__ import annotations
@@ -67,7 +67,8 @@ class FixedKVCache:
         self.signature = None
         # With a copy stream the storage is in CPU memory, and BlockStreamer sets
         # ``loaded`` to its copy on the GPU before each use.
-        self.copy_stream = self.arena = None
+        # ``copies`` holds the events of the last copies off the GPU, of all caches.
+        self.copy_stream = self.arena = self.copies = None
         self.loaded = None
 
     def _allocate(self, like, shape):
@@ -81,11 +82,17 @@ class FixedKVCache:
             for destination, source in planes:
                 destination.copy_(source)
             return
+        # The GPU memory of a copy's source is free again only when the copy is done,
+        # and Python runs far ahead of the GPU: without a bound, dozens of blocks' K and
+        # V piled up (6 GiB and more at 4K) until the GPU was full.
+        while len(self.copies) > 1:
+            self.copies.popleft().synchronize()
         self.copy_stream.wait_stream(torch.cuda.current_stream(self.copy_stream.device))
         with torch.cuda.stream(self.copy_stream):
             for destination, source in planes:
                 destination.copy_(source, non_blocking=True)
                 source.record_stream(self.copy_stream)
+        self.copies.append(self.copy_stream.record_event())
 
     def history(self, current, *, origin, train_frames=ROPE_WINDOW_LATENTS):
         """Expose physical buffers, slot IDs and positions relative to the RoPE origin."""
@@ -112,14 +119,15 @@ class FixedKVCache:
         """Copy only newly retained KV planes after a successful attention block."""
         if key.ndim != 4 or value.ndim != 4:
             raise ValueError("KV tensors must have shape [B,tokens,heads,head_dim].")
-        if key.dtype != value.dtype or key.device != value.device:
-            raise ValueError("Key and value must share dtype and device.")
+        if key.device != value.device:
+            raise ValueError("Key and value must share a device.")
         if start != self.next_latent_frame or frames <= 0 or key.shape != value.shape:
             raise ValueError("KV commits must be consecutive, shape-matched blocks.")
         if key.shape[1] % frames:
             raise ValueError("KV length must contain complete spatial planes.")
         span = key.shape[1] // frames
-        signature = (key.shape[0], span, key.shape[2:], key.dtype, key.device)
+        dtypes = (key.dtype, value.dtype)
+        signature = (key.shape[0], span, key.shape[2:], dtypes, key.device)
         if self.signature is not None and self.signature != signature:
             raise ValueError("KV geometry changed within a video; reset the state.")
         self.signature = signature

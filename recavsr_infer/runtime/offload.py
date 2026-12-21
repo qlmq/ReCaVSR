@@ -3,7 +3,7 @@
 # fork's refvsr_inference/runtime/offload.py (Apache License 2.0).
 """Stream transformer blocks' weights from page-locked CPU memory.
 
-The 30 blocks hold 8.8 GiB of BF16 weights. Where they do not all fit beside
+The 30 blocks hold 8.8 GiB of BF16 weights (half of that in INT8). Where they do not all fit beside
 the KV caches and the working memory, some of them stay in CPU memory: each is
 copied to one of two GPU slots before it runs, on a separate CUDA stream while
 the blocks before it compute. The same weights run, so the output is the same.
@@ -18,6 +18,7 @@ from __future__ import annotations
 import ctypes
 import math
 import os
+from collections import deque
 from dataclasses import dataclass
 
 import torch
@@ -121,8 +122,10 @@ class BlockStreamer:
         if len(self.order) < max(3, len(caches)):
             raise ValueError("KV caches are streamed only with all blocks' weights.")
         self.caches = dict(enumerate(caches))
+        copies = deque()
         for cache in caches:
             cache.copy_stream = self.copy_stream
+            cache.copies = copies
             cache.arena = self.arena
 
     def _load_cache(self, cache, slot):
@@ -131,8 +134,8 @@ class BlockStreamer:
             shape = (cache.key.shape[0], tokens, *cache.key.shape[2:])
             self.kv_slots = [
                 [
-                    torch.empty(shape, dtype=cache.key.dtype, device=self.device)
-                    for _ in range(2)
+                    torch.empty(shape, dtype=source.dtype, device=self.device)
+                    for source in (cache.key, cache.value)
                 ]
                 for _ in range(2)
             ]
@@ -185,17 +188,29 @@ class BlockStreamer:
 # (2,040) and 8.2 at 4K (8,160), the KV caches' GPU slots included.
 STREAMED_BASE = 2.1 * GIB
 STREAMED_PER_TOKEN = 7.4e-4 * GIB
-KV_BYTES_PER_TOKEN = 2 * 3072 * 2  # BF16 keys and values
+KV_BYTES_PER_TOKEN = 2 * 3072 * 2  # BF16 keys, BF16 or FP16 values
 # Kept free besides the estimate: what the allocator reserves without using, compiled
 # kernels, other programs growing a little. Generous, because streaming more blocks
 # costs no measurable time, and Windows pages GPU memory out when it runs short.
 MARGIN = 1.5 * GIB
 MARGIN_OF_WORKING = 0.5
+# Less than this free on the GPU: do not keep cached memory from block to block.
+LOW_MEMORY = 1.5 * GIB
 
 
 def nvenc_bytes(height, width):
     """GPU memory of an NVENC session at this output size, with lookahead."""
     return int((0.25 + 0.25 * height * width / 1e6) * GIB)
+
+
+def trim_cached_memory(device, always=False):
+    """Give back GPU memory that PyTorch only caches when little is left free.
+
+    Windows lets GPU memory be overcommitted and pages it between programs. With the
+    GPU full, a 4K run stood still as soon as another program used the GPU at all.
+    """
+    if always or torch.cuda.mem_get_info(device)[0] < LOW_MEMORY:
+        torch.cuda.empty_cache()
 
 
 def available_memory():

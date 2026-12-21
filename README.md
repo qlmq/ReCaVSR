@@ -19,7 +19,7 @@ weights.
 
 > **This is a modified fork** of [kopperx/ReCaVSR](https://github.com/kopperx/ReCaVSR)
 > (Apache License 2.0). It streams its input and output, runs 4K output on a 16 GB GPU,
-> offers more video codecs, handles color matrices and ranges, and reports progress to
+> offers INT8 inference and more video codecs, handles color matrices and ranges, and reports progress to
 > other programs. The model and its weights are unchanged. Changed and added files say so
 > in their first lines.
 
@@ -96,9 +96,15 @@ uvx hf download kopper/ReCaVSR vae.safetensors --local-dir checkpoints
 - `--color-fix wavelet` or `--color-fix adain` enables color correction.
 - `--model-dir /path/to/checkpoints` selects another model directory.
 - `--frames 31` limits the run to a short preview.
-- `--no-compile-blocks --no-compile-decoder` disables compilation. That starts faster and
-  runs slower: at 1080p it wins below roughly 1,300 frames, at 4K below roughly 250. Its
-  output is also the same on every run; compiled runs differ slightly from each other.
+- `--dit-linear int8 --dit-attention int8` compute the transformer's linear layers and
+  self-attention in INT8: about 40% less time per block at 1080p and 30% at 4K, and about
+  3 GiB less GPU memory at 1080p. The output changes slightly (39–46 dB PSNR against the
+  default on three clips; against the ground truth, PSNR fell by at most 0.05 dB). They
+  turn compilation off, so the first block also starts sooner.
+- `--no-compile-blocks --no-compile-decoder` disables compilation. That starts about 35
+  seconds faster and runs slower: at 1080p it wins below roughly 3,000 frames, at 4K below
+  roughly 400. Its output is also the same on every run; compiled runs differ slightly from
+  each other.
 - `--dit-offload-blocks` and `--dit-offload-kv` keep part of the transformer in CPU memory
   without changing the output. The default, `auto`, chooses from the free GPU memory.
 

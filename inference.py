@@ -1,7 +1,8 @@
 # Modified in this fork (2026-12-21): input and output are streamed instead of held in
 # memory, output codec and pixel format options, color-managed input and output,
 # --progress-json events and "cancel" on stdin, and streaming of the DiT blocks' weights
-# from CPU memory (--dit-offload-blocks) so that 4K output fits on a 16 GB GPU.
+# from CPU memory (--dit-offload-blocks) so that 4K output fits on a 16 GB GPU; INT8
+# linear layers and attention in the DiT (--dit-linear, --dit-attention).
 """Offline, single-GPU, streaming ReCaVSR inference."""
 
 from __future__ import annotations
@@ -18,6 +19,9 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+# Before torch allocates: growable segments, which can give back all the GPU memory they
+# only cache (see trim_cached_memory). The output is the same; a user's value wins.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 # Triton 3.9 fuses multiply-adds in kernels that do not say otherwise, and warns that
 # 3.10 will not; keep fusing so that the output does not change with its version. Set
 # before triton is imported; a value set by the user wins.
@@ -51,6 +55,7 @@ from recavsr_infer.runtime.offload import (
     nvenc_bytes,
     plan_offload,
     spread,
+    trim_cached_memory,
 )
 from recavsr_infer.runtime.transformer import TransformerSession
 from recavsr_infer.video import (
@@ -126,16 +131,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Self-attention window in spatial tokens, not pixels (default: 22 40).",
     )
     parser.add_argument(
+        "--dit-linear",
+        choices=("bf16", "int8"),
+        default="bf16",
+        help="Precision of the DiT blocks' linear layers. int8 is faster and halves the "
+        "memory of the weights, and changes the output slightly (default: bf16).",
+    )
+    parser.add_argument(
+        "--dit-attention",
+        choices=("bf16", "int8"),
+        default="bf16",
+        help="Precision of the DiT blocks' self-attention. int8 (with FP16 values) is "
+        "faster and changes the output slightly (default: bf16).",
+    )
+    parser.add_argument(
         "--compile-blocks",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Compile DiT blocks with torch.compile (default: enabled).",
+        default=None,
+        help="Compile DiT blocks with torch.compile (default: enabled, except with "
+        "--dit-linear int8 or --dit-attention int8, which do not support it).",
     )
     parser.add_argument(
         "--compile-decoder",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Compile Wan or FlashDecoder (default: enabled).",
+        default=None,
+        help="Compile Wan or FlashDecoder (default: as for --compile-blocks).",
     )
     parser.add_argument(
         "--channels-last-decoder",
@@ -180,6 +200,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.decoder == "flashdecoder" and args.decoder_checkpoint is None:
         args.decoder_checkpoint = args.model_dir / "flashdecoder.safetensors"
+    int8 = "int8" in (args.dit_linear, args.dit_attention)
+    if int8 and args.compile_blocks:
+        parser.error(
+            "--compile-blocks does not go with --dit-linear int8 or --dit-attention int8."
+        )
+    if args.compile_blocks is None:
+        args.compile_blocks = not int8
+    if args.compile_decoder is None:
+        args.compile_decoder = not int8
     if args.channels_last_decoder is None:
         args.channels_last_decoder = args.decoder == "wan"
     if args.decoder == "flashdecoder":
@@ -288,7 +317,9 @@ def output_frames(decoded, items, lq, offset, args, encoder):
 def plan_memory(args, height, width, encoder, device):
     """Which part of the DiT stays in CPU memory, from the free GPU memory."""
     validate_package(args.model_dir)
-    block_bytes, actions = block_profile(args.model_dir)
+    block_bytes, actions = block_profile(
+        args.model_dir, int8_linear=args.dit_linear == "int8"
+    )
     blocks = None if args.dit_offload_blocks == "auto" else args.dit_offload_blocks
     if blocks is not None:
         blocks = min(blocks, len(actions))
@@ -367,7 +398,12 @@ def main(args) -> None:
     try:
         with torch.inference_mode(), torch.cuda.device(device):
             streamed = spread(plan.blocks, 30)
-            model = load_model(args.model_dir, device=device, cpu_blocks=streamed)
+            model = load_model(
+                args.model_dir,
+                device=device,
+                cpu_blocks=streamed,
+                int8_linear=args.dit_linear == "int8",
+            )
             streamer = (
                 BlockStreamer(model.blocks, streamed, device) if streamed else None
             )
@@ -390,6 +426,7 @@ def main(args) -> None:
                 compile_mode=args.compile_mode,
                 streamer=streamer,
                 stream_kv=plan.kv,
+                int8_attention=args.dit_attention == "int8",
             )
             decoder = create_decoder_session(vae, compile_decoder=args.compile_decoder)
             timer = StepTimer()
@@ -407,11 +444,10 @@ def main(args) -> None:
                     dit_start.record()
                     latent = transformer.step(lq)
                     dit_end.record()
-                    if index == 0:
-                        # The first block is three times as long as the others: give
-                        # back the memory only it needed, also for NVENC, which opens
-                        # with the first frame.
-                        torch.cuda.empty_cache()
+                    # The first block is three times as long as the others: give back
+                    # the memory only it needed, also for NVENC, which opens with the
+                    # first frame.
+                    trim_cached_memory(device, always=index == 0)
                     offset = 0
                     for decoded in decode_block(decoder, latent, lq):
                         take = min(len(items) - offset, decoded.shape[2])
@@ -428,8 +464,7 @@ def main(args) -> None:
                         offset += take
                     del decoded, latent, lq
                     decode_end.record()
-                    if index == 0:
-                        torch.cuda.empty_cache()
+                    trim_cached_memory(device, always=index == 0)
                     timer.add(dit_start, dit_end, decode_end)
                     if offset != len(items):
                         raise RuntimeError("Decoder returned too few frames.")

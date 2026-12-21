@@ -1,4 +1,5 @@
-# Modified in this fork (2026-12-21): load_model can leave blocks in CPU memory.
+# Modified in this fork (2026-12-21): load_model can leave blocks in CPU memory and
+# quantize their linear layers to INT8.
 """Strict loading of a single, already-merged DiT safetensors checkpoint."""
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import load_file
 
+from .kernels.int8_linear import QUANTIZED_WEIGHTS, quantize_block
 from .models.transformer_wan import WanRotaryPosEmbed, WanTransformer3DModel
 
 
@@ -56,26 +58,36 @@ def validate_package(root: str | Path) -> None:
             raise ValueError(f"DiT checkpoint is missing {prefix} parameters.")
 
 
-def block_profile(root: str | Path) -> tuple[int, list[str]]:
-    """(bytes of one transformer block in BF16, the KV router's action per block)."""
+def block_profile(
+    root: str | Path, *, int8_linear: bool = False
+) -> tuple[int, list[str]]:
+    """(bytes of one transformer block, the KV router's action per block). The weights
+    are BF16, or with ``int8_linear`` INT8 where quantize_block stores them so."""
     root = Path(root)
     config = json.loads((root / "model_config.json").read_text())
     actions = config["static_kv_router"]["layer_actions"]
     with safe_open(root / "transformer.safetensors", framework="pt") as stream:
-        sizes = [
-            math.prod(stream.get_slice(key).get_shape())
-            for key in stream.keys()
-            if key.startswith("blocks.")
-        ]
-    return 2 * sum(sizes) // len(actions), actions
+        size = 0
+        for key in stream.keys():
+            if key.startswith("blocks."):
+                shape = stream.get_slice(key).get_shape()
+                quantized = int8_linear and key.split(".", 2)[2] in QUANTIZED_WEIGHTS
+                # INT8 weights have an FP32 scale per output channel.
+                size += (
+                    math.prod(shape) + 4 * shape[0]
+                    if quantized
+                    else 2 * math.prod(shape)
+                )
+    return size // len(actions), actions
 
 
 def load_model(
-    model_dir: str | Path, *, device="cuda:0", cpu_blocks=()
+    model_dir: str | Path, *, device="cuda:0", cpu_blocks=(), int8_linear=False
 ) -> WanTransformer3DModel:
     """Load one complete checkpoint strictly; no adapter merging or key rewriting.
 
     The transformer blocks in ``cpu_blocks`` stay in CPU memory (for BlockStreamer).
+    ``int8_linear`` quantizes the blocks' linear layers, on the GPU.
     """
     root = Path(model_dir)
     validate_package(root)
@@ -85,6 +97,12 @@ def load_model(
     model.load_state_dict(state, strict=True, assign=True)
     del state
     model = model.to(dtype=torch.bfloat16).eval().requires_grad_(False)
+    if int8_linear:
+        for index, block in enumerate(model.blocks):
+            quantize_block(block.to(device))
+            if index in cpu_blocks:
+                block.to("cpu")
+        torch.cuda.empty_cache()
     cpu_blocks = {index: model.blocks[index] for index in cpu_blocks}
     for index in cpu_blocks:
         model.blocks[index] = torch.nn.Identity()

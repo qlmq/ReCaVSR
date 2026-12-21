@@ -1,5 +1,6 @@
 # Modified in this fork (2026-12-21): blocks may stream their weights and KV caches from
-# CPU memory (offload.py), the input may be an LQBlock, and temporaries are freed sooner.
+# CPU memory (offload.py), the input may be an LQBlock, temporaries are freed sooner,
+# eager blocks use fused kernels, and linear layers and attention may be INT8.
 """Pure-tensor transformer blocks with per-video rolling state outside compile."""
 
 from __future__ import annotations
@@ -8,7 +9,10 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from ..kernels.fused import add_gated, can_rotate, modulate, rotate
+from ..kernels.int8_linear import Int8Linear, quantize
 from ..kernels.local_attention import paired_attention, sdpa_attention
+from ..kernels.local_attention_int8 import paired_attention_int8
 from ..kernels.native_norm import native_layer_norm, native_rms_norm
 from ..video import LQBlock
 from .cache import FixedKVCache
@@ -36,9 +40,12 @@ class PreparedBlock(nn.Module):
         *,
         window=DEFAULT_SPATIAL_WINDOW,
         native_norms=False,
+        int8_attention=False,
     ):
         super().__init__()
         self.block = block
+        self.int8_linear = isinstance(block.ffn.net[2], Int8Linear)
+        self.int8_attention = int8_attention
         self.height, self.width = rope.height, rope.width
         self.window = tuple(window)
         self.native_norms = native_norms
@@ -76,7 +83,17 @@ class PreparedBlock(nn.Module):
     def spatial(self, x):
         shape = x.shape
         x = x.reshape(shape[0], -1, self.height * self.width, shape[2], shape[3])
+        if shape[0] == 1 and can_rotate(x[0], self.spatial_cos[0], self.spatial_sin[0]):
+            return rotate(x[0], self.spatial_cos[0], self.spatial_sin[0]).view(shape)
         return apply_rotary(x, self.spatial_cos, self.spatial_sin).reshape(shape)
+
+    def modulated(self, module, hidden, scale, shift):
+        """LayerNorm and modulation: a tensor, or the input of an Int8Linear."""
+        if self.int8_linear:
+            factor, add = (1 + scale).reshape(-1), shift.reshape(-1)
+            return quantize(hidden, (module.eps, factor, add))
+        normed = self.layer_norm(module, hidden.float())
+        return modulate(normed, scale, shift, hidden.dtype)
 
     def forward(
         self, hidden, past_key, past_value, slots, past_positions, query_positions
@@ -88,9 +105,7 @@ class PreparedBlock(nn.Module):
         shift, scale, gate, cshift, cscale, cgate = [
             part.squeeze(2) for part in self.modulation.chunk(6, dim=2)
         ]
-        norm = (self.layer_norm(b.norm1, hidden.float()) * (1 + scale) + shift).to(
-            hidden.dtype
-        )
+        norm = self.modulated(b.norm1, hidden, scale, shift)
         a = b.attn1
         if a.fused_projections:
             q, k, v = a.to_qkv(norm).chunk(3, -1)
@@ -99,7 +114,10 @@ class PreparedBlock(nn.Module):
         q = self.spatial(self.rms_norm(a.norm_q, q).unflatten(2, (a.heads, -1)))
         k = self.spatial(self.rms_norm(a.norm_k, k).unflatten(2, (a.heads, -1)))
         v = v.unflatten(2, (a.heads, -1))
-        attention = paired_attention if self.local else sdpa_attention
+        if self.int8_attention:
+            attention, v = paired_attention_int8, v.to(torch.float16)
+        else:
+            attention = paired_attention if self.local else sdpa_attention
         out = attention(
             q,
             k,
@@ -117,7 +135,7 @@ class PreparedBlock(nn.Module):
         )
         out = a.to_out[1](a.to_out[0](out.flatten(2).to(q.dtype)))
         del norm, q
-        hidden = (hidden.float() + out * gate).to(hidden.dtype)
+        hidden = add_gated(hidden, out, gate)
         del out
         a = b.attn2
         norm = self.layer_norm(b.norm2, hidden.float()).to(hidden.dtype)
@@ -130,15 +148,15 @@ class PreparedBlock(nn.Module):
         ).transpose(1, 2)
         hidden = hidden + a.to_out[1](a.to_out[0](out.flatten(2).to(q.dtype)))
         del norm, q, out
-        norm = (self.layer_norm(b.norm3, hidden.float()) * (1 + cscale) + cshift).to(
-            hidden.dtype
-        )
-        hidden = (hidden.float() + self.ffn(norm).float() * cgate).to(hidden.dtype)
+        norm = self.modulated(b.norm3, hidden, cscale, cshift)
+        hidden = add_gated(hidden, self.ffn(norm), cgate)
         return hidden, k, v
 
     def ffn(self, x):
         if torch.compiler.is_compiling():
             return self.block.ffn(x)
+        if self.int8_linear:  # the first layer includes the activation
+            return self.block.ffn.net[2](self.block.ffn.net[0](x))
         # The same as the module, with the activation in place: its input and
         # output, 14336 wide, were the largest tensors of a block.
         expand, _, project = self.block.ffn.net
@@ -167,6 +185,7 @@ class TransformerSession:
         native_norms=False,
         streamer=None,
         stream_kv=False,
+        int8_attention=False,
     ):
         if (
             height % SPATIAL_TOKEN_STRIDE
@@ -198,6 +217,10 @@ class TransformerSession:
             torch.tensor([INFERENCE_TIMESTEP], device=self.device),
             prompt.to(device=self.device, dtype=self.dtype),
         )
+        if compile_blocks and (
+            int8_attention or isinstance(model.blocks[0].ffn.net[2], Int8Linear)
+        ):
+            raise ValueError("INT8 blocks cannot be compiled.")
         self.streamer = streamer if streamer is not None else ()
         self.cores = []
         for index, block in enumerate(model.blocks):
@@ -210,6 +233,7 @@ class TransformerSession:
                     self.rope,
                     window=window,
                     native_norms=native_norms,
+                    int8_attention=int8_attention,
                 ).eval()
             )
             if index in self.streamer:
