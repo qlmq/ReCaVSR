@@ -18,6 +18,12 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+# Triton 3.9 fuses multiply-adds in kernels that do not say otherwise, and warns that
+# 3.10 will not; keep fusing so that the output does not change with its version. Set
+# before triton is imported; a value set by the user wins.
+os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
+
+# ruff: noqa: E402
 import numpy as np
 import torch
 from safetensors.torch import load_file

@@ -90,7 +90,6 @@ class FlashDecoderSession:
                 options={
                     **torch._inductor.list_mode_options(compile_mode),
                     "emulate_precision_casts": True,
-                    "force_same_precision": True,
                     "freezing": True,
                     "comprehensive_padding": False,
                 },

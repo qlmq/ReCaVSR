@@ -1,3 +1,5 @@
+# Modified in this fork (2026-12-21): torch 2.16 (CUDA 13.2), triton 3.9, diffusers 0.43.0,
+# triton-windows on Windows, and a lock file that covers Windows as well as Linux.
 [build-system]
 requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
@@ -11,8 +13,10 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.11,<3.14"
 dependencies = [
-  "torch==2.10.0", "triton>=3.6,<3.7",
-  "diffusers==0.37.1", "safetensors>=0.7",
+  "torch==2.16.0",
+  "triton>=3.9,<3.10; sys_platform == 'linux'",
+  "triton-windows>=3.9,<3.10; sys_platform == 'win32'",
+  "diffusers==0.43.0", "safetensors>=0.7",
   "einops>=0.8", "numpy>=2", "av>=17",
   "opencv-python-headless>=4.13",
 ]
@@ -21,12 +25,15 @@ dependencies = [
 dev = ["ruff>=0.12", "build>=1"]
 
 [tool.uv]
-environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+environments = [
+  "sys_platform == 'linux' and platform_machine == 'x86_64'",
+  "sys_platform == 'win32' and platform_machine == 'AMD64'",
+]
 [tool.uv.sources]
-torch = { index = "pytorch-cu130" }
+torch = { index = "pytorch-cu132" }
 [[tool.uv.index]]
-name = "pytorch-cu130"
-url = "https://download.pytorch.org/whl/cu130"
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
 explicit = true
 
 [tool.setuptools.packages.find]

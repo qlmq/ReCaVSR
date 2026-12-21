@@ -32,8 +32,8 @@ weights.
 
 ## Quick Start
 
-**Requirements:** Linux x86-64, Python 3.11–3.13, an NVIDIA GPU, and a CUDA
-13.0-compatible driver. Install [uv](https://docs.astral.sh/uv/getting-started/installation/)
+**Requirements:** Linux x86-64 or Windows, Python 3.11–3.13, an NVIDIA GPU, and a CUDA
+13.2-compatible driver (this fork was tested on Windows only). Install [uv](https://docs.astral.sh/uv/getting-started/installation/)
 before running these commands.
 
 1. Clone the repository and install the locked dependencies:

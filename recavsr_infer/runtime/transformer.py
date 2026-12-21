@@ -225,7 +225,6 @@ class TransformerSession:
                     options={
                         **torch._inductor.list_mode_options(compile_mode),
                         "emulate_precision_casts": True,
-                        "force_same_precision": True,
                     },
                 )
                 for b in self.cores

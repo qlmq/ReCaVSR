@@ -1,3 +1,4 @@
+# Modified in this fork (2026-12-21): dropped a torch.compile option that torch 2.16 removed.
 """Per-video causal Wan decoder; completed RGB chunks need not remain on GPU."""
 
 from __future__ import annotations
@@ -88,7 +89,6 @@ class DecoderSession:
                 options={
                     **torch._inductor.list_mode_options(compile_mode),
                     "emulate_precision_casts": True,
-                    "force_same_precision": True,
                     # Preserve the validated layout for cached causal Conv3d decoding.
                     "comprehensive_padding": False,
                 },
