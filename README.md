@@ -119,24 +119,25 @@ The output is `.mp4`, `.mov` or `.mkv`, tagged BT.709 limited range.
 | `--video-codec` | `--video-preset` | `--video-quality` | `--video-pix-fmt` |
 | --- | --- | --- | --- |
 | `libx264` (default) | `medium` | CRF 18 | `yuv420p` |
-| `libx265` | `slow` | CRF 16 | `yuv420p10le` |
-| `hevc_nvenc` | `p7` | CQ 16 | `yuv420p10le` |
-| `h264_nvenc` | `p7` | CQ 16 | `yuv420p` |
-| `av1_nvenc` | `p7` | CQ 20 | `yuv420p10le` |
-| `libsvtav1` (`.mp4` and `.mkv` only) | `2` (0–13, 0 is the slowest) | CRF 16 (0–63, whole numbers) | `yuv420p10le` |
+| `libx265` | `medium` | CRF 20 | `yuv420p10le` |
+| `hevc_nvenc` | `p5` | CQ 21 | `yuv420p10le` |
+| `h264_nvenc` | `p5` | CQ 19 | `yuv420p` |
+| `av1_nvenc` | `p5` | CQ 26 | `yuv420p10le` |
+| `libsvtav1` (`.mp4` and `.mkv` only) | `6` (0–13, 0 is the slowest) | CRF 25 (0–63, whole numbers) | `yuv420p10le` |
 | `ffv1` (lossless, `.mkv` only) | – | – | `yuv420p10le` |
 
-The table shows each codec's defaults. With an odd output width or height the default
+The table shows each codec's defaults. `libx264` encodes as the original ReCaVSR does; the
+others are set to a quality estimated to be close to it. With an odd output width or height the default
 pixel format is 4:4:4; `hevc_nvenc`, `av1_nvenc` and `libsvtav1` cannot write such sizes.
 
 More encoder options:
 
 - `--video-tune`: a tune of the codec, such as `film` or `grain` for `libx264`, `hq` or
-  `uhq` for NVENC, `vq` or `psnr` for `libsvtav1` (`--help` lists them). With `libx265`,
-  the built-in parameters override all that `psnr`, `ssim` and `animation` set.
+  `uhq` for NVENC, `vq` or `psnr` for `libsvtav1` (`--help` lists them). The defaults are
+  none for `libx264` and `libx265`, `hq` for NVENC and `vq` for `libsvtav1`.
 - `--video-threads`: the thread pool of `libx265`, or the threads of `libx264` and `ffv1`.
 - `--x265-params`, `--x264-params`, `--svtav1-params`: more parameters as
-  `key=value:key=value`. They override the built-in ones, which are those of FlashVSR+.
+  `key=value:key=value`. They override the tune and the few built-in parameters.
 - `--nvenc-options="-rc-lookahead 48 -cq 18"`: more FFmpeg options for the NVENC encoders
   (with the equals sign). The tune `uhq` needs at least 4 B-frames (`-bf`).
 

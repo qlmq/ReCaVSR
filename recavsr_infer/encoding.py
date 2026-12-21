@@ -3,10 +3,11 @@
 # refvsr_inference/encoding.py (Apache License 2.0).
 """Output video encoders: the codec table, per-codec defaults and validation.
 
-The option names, the built-in tuning and the non-x264 defaults follow FlashVSR+
-(``--video-codec``, ``--video-preset``, ``--video-tune``, ...); libx264 keeps
-ReCaVSR's original preset, quality and format (medium, CRF 18, no tune, 8-bit
-4:2:0, or 4:4:4 for an odd width or height, which 4:2:0 cannot hold).
+The option names follow FlashVSR+ (``--video-codec``, ``--video-preset``,
+``--video-tune``, ...). libx264 defaults to ReCaVSR's original settings (medium,
+CRF 18, no tune, 8-bit 4:2:0, or 4:4:4 for an odd width or height, which 4:2:0
+cannot hold); the other codecs to a quality that should be close to it (estimated,
+not measured). Tuning beyond that is up to the caller, through the options.
 """
 
 from __future__ import annotations
@@ -43,15 +44,6 @@ H264_NVENC_TUNES = ("none", "hq", "ll", "ull", "lossless")  # uhq is HEVC / AV1 
 # SVT-AV1 takes its tune as a number in svtav1-params; IQ (3) cannot do this kind of
 # encode.
 SVTAV1_TUNE_IDS = {"vq": 0, "psnr": 1, "ssim": 2, "ms-ssim": 4, "vmaf": 5}
-
-# Tuning for live action on top of the preset and tune, the same as FlashVSR+'s: more
-# bits for dark and flat areas (AQ), grain and texture kept (psy, no SAO, weaker
-# deblocking), and more B-frames.
-X265_PARAMS = {
-    "log-level": "warning", "aq-mode": "3", "aq-strength": "0.8", "psy-rd": "2.0",
-    "psy-rdoq": "1.0", "sao": "0", "deblock": "-1,-1", "bframes": "8",
-}
-X264_PARAMS = {"aq-mode": "3", "bframes": "8"}
 
 # Constant-quality NVENC: VBR with CQ and no bitrate target, a full-resolution
 # second pass, spatial and temporal AQ, 20 frames of lookahead, and four
@@ -109,31 +101,31 @@ CODECS = {
     "libx264": CodecSpec(
         "x264", {**_X26X_FORMATS, "yuv444p": "yuv444p"}, "yuv420p",
         X26X_PRESETS, "medium", 18.0, tunes=X264_TUNES, tune="none",
-        params_option="x264-params", params=X264_PARAMS, min_threads=0,
+        params_option="x264-params", min_threads=0,
     ),
     "libx265": CodecSpec(
-        "x265", _X26X_FORMATS, "yuv420p10le", X26X_PRESETS, "slow", 16.0,
+        "x265", _X26X_FORMATS, "yuv420p10le", X26X_PRESETS, "medium", 20.0,
         tunes=X265_TUNES, tune="none",
-        params_option="x265-params", params=X265_PARAMS, min_threads=1,
+        params_option="x265-params", params={"log-level": "warning"}, min_threads=1,
     ),
     "hevc_nvenc": CodecSpec(
-        "nvenc", _NVENC_10BIT_FORMATS, "yuv420p10le", NVENC_PRESETS, "p7", 16.0,
-        tunes=NVENC_TUNES, tune="uhq", options={**NVENC_OPTIONS, **HEVC_NVENC_RATE_LIMIT},
+        "nvenc", _NVENC_10BIT_FORMATS, "yuv420p10le", NVENC_PRESETS, "p5", 21.0,
+        tunes=NVENC_TUNES, tune="hq", options={**NVENC_OPTIONS, **HEVC_NVENC_RATE_LIMIT},
     ),
     # 10-bit H.264 NVENC needs an RTX 50 series GPU, so it is not offered.
     "h264_nvenc": CodecSpec(
         "nvenc", {"yuv420p": "yuv420p", "yuv444p": "yuv444p"}, "yuv420p", NVENC_PRESETS,
-        "p7", 16.0, tunes=H264_NVENC_TUNES, tune="hq", options=NVENC_OPTIONS,
+        "p5", 19.0, tunes=H264_NVENC_TUNES, tune="hq", options=NVENC_OPTIONS,
     ),
     # AV1 NVENC (RTX 40 series and newer): CQ 0-63, 4:2:0 only.
     "av1_nvenc": CodecSpec(
-        "nvenc", _NVENC_10BIT_FORMATS, "yuv420p10le", NVENC_PRESETS, "p7", 20.0,
-        max_quality=63, tunes=NVENC_TUNES, tune="uhq", options=NVENC_OPTIONS,
+        "nvenc", _NVENC_10BIT_FORMATS, "yuv420p10le", NVENC_PRESETS, "p5", 26.0,
+        max_quality=63, tunes=NVENC_TUNES, tune="hq", options=NVENC_OPTIONS,
     ),
     # AV1 on the CPU: CRF 0-63, 4:2:0 only. FFmpeg writes no AV1 to .mov.
     "libsvtav1": CodecSpec(
         "svtav1", {"yuv420p": "yuv420p", "yuv420p10le": "yuv420p10le"}, "yuv420p10le",
-        SVTAV1_PRESETS, "2", 16.0, max_quality=63, whole_quality=True,
+        SVTAV1_PRESETS, "6", 25.0, max_quality=63, whole_quality=True,
         tunes=tuple(SVTAV1_TUNE_IDS), tune="vq",
         params_option="svtav1-params", params=SVTAV1_PARAMS, containers=(".mp4", ".mkv"),
     ),
@@ -407,11 +399,8 @@ class VideoEncoder:
         params = dict(spec.params)
         if spec.family == "svtav1":
             params = {"tune": str(SVTAV1_TUNE_IDS[self.resolved_tune]), **params}
-        elif spec.family == "x265":
-            if self.resolved_tune == "zerolatency":
-                del params["bframes"]  # it has no lookahead, and x265 refuses both
-            if self.threads is not None:
-                params["pools"] = str(self.threads)
+        elif spec.family == "x265" and self.threads is not None:
+            params["pools"] = str(self.threads)
         for key, value in _parse_params(spec.params_option, self.extra).items():
             params.pop(key, None)
             params[key] = value
@@ -436,7 +425,8 @@ class VideoEncoder:
             options.update(extra)
         if spec.params_option is not None:
             params = {**self.params(), **params}
-            options[spec.params_option] = ":".join(f"{k}={v}" for k, v in params.items())
+            if params:
+                options[spec.params_option] = ":".join(f"{k}={v}" for k, v in params.items())
         return options
 
     def configure(self, context, width, height):
