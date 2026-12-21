@@ -1,3 +1,5 @@
+# Modified in this fork (2026-12-21): wavelet_color_fix returns a tensor on the GPU, at
+# the bit depth the encoder takes.
 """Framewise color correction from the StableSR paper (Sec. 3.1, Eqs. 2-5).
 
 Reimplemented for streaming RGB video; no additional models or dependencies.
@@ -80,8 +82,15 @@ def adain_color_fix(decoded: torch.Tensor, reference: torch.Tensor) -> torch.Ten
 
 
 @torch.inference_mode()
-def wavelet_color_fix(decoded: torch.Tensor, input_rgb: np.ndarray) -> np.ndarray:
-    """Match the dataset wavelet protocol, returning RGB uint8 [T,H,W,3].
+def wavelet_color_fix(
+    decoded: torch.Tensor,
+    input_rgb: np.ndarray,
+    white: int = 255,
+    dtype: torch.dtype = torch.uint8,
+) -> torch.Tensor:
+    """Match the dataset wavelet protocol, returning integer RGB [T,H,W,3].
+
+    ``white`` is the value of 1.0 (255 for uint8).
 
     decoded: cropped valid [1,3,T,H,W] frames in [-1,1].
     input_rgb: matching original, unpadded uint8 LQ frames [T,h,w,3].
@@ -113,5 +122,5 @@ def wavelet_color_fix(decoded: torch.Tensor, input_rgb: np.ndarray) -> np.ndarra
         fixed = _wavelet(content, reference).clamp_(0, 1)
         # Quantize directly in [0,1], without a rounding-sensitive [-1,1] round trip.
         return (
-            fixed.mul_(255.0).round_().to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
+            fixed.mul_(float(white)).round_().to(dtype).permute(0, 2, 3, 1).contiguous()
         )

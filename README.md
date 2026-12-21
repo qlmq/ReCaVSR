@@ -17,6 +17,12 @@ cache scopes to transformer layers, and decodes with a low-resolution-conditione
 FlashDecoder. This repository provides the inference code and links to pretrained
 weights.
 
+> **This is a modified fork** of [kopperx/ReCaVSR](https://github.com/kopperx/ReCaVSR)
+> (Apache License 2.0). It streams its input and output, runs 4K output on a 16 GB GPU,
+> offers more video codecs, handles color matrices and ranges, and reports progress to
+> other programs. The model and its weights are unchanged. Changed and added files say so
+> in their first lines.
+
 ## Visual Results
 
 | Low-resolution input | ReCaVSR output (4×) |
@@ -90,7 +96,36 @@ uvx hf download kopper/ReCaVSR vae.safetensors --local-dir checkpoints
 - `--color-fix wavelet` or `--color-fix adain` enables color correction.
 - `--model-dir /path/to/checkpoints` selects another model directory.
 - `--frames 31` limits the run to a short preview.
-- `--no-compile-blocks --no-compile-decoder` disables compilation.
+- `--no-compile-blocks --no-compile-decoder` disables compilation. That starts faster and
+  runs slower: at 1080p it wins below roughly 1,300 frames, at 4K below roughly 250. Its
+  output is also the same on every run; compiled runs differ slightly from each other.
+- `--dit-offload-blocks` and `--dit-offload-kv` keep part of the transformer in CPU memory
+  without changing the output. The default, `auto`, chooses from the free GPU memory.
+
+### Output format
+
+The output is `.mp4`, `.mov` or `.mkv`, tagged BT.709 limited range.
+
+| `--video-codec` | `--video-preset` | `--video-quality` | `--video-pix-fmt` |
+| --- | --- | --- | --- |
+| `libx264` (default) | `medium` | CRF 18 | `yuv420p` |
+| `libx265` | `slow` | CRF 16 | `yuv420p10le` |
+| `hevc_nvenc` | `p7` | CQ 16 | `yuv420p10le` |
+| `h264_nvenc` | `p7` | CQ 16 | `yuv420p` |
+| `av1_nvenc` | `p7` | CQ 20 | `yuv420p10le` |
+| `ffv1` (lossless, `.mkv` only) | – | – | `yuv420p10le` |
+
+The table shows each codec's defaults. With an odd output width or height the default
+pixel format is 4:4:4; `hevc_nvenc` and `av1_nvenc` cannot write such sizes.
+
+The input's color matrix and range follow its tags; untagged video is read as BT.709 from
+720 lines up and as BT.601 below. HDR input is processed as SDR, with a warning.
+
+### Progress and canceling
+
+With `--progress-json`, lines of the form `@@progress {json}` report the events `start`,
+`temporary`, `chunk` (one per block) and `done`, and a `cancel` line on stdin stops the run
+like Ctrl+C: the temporary file is removed and the exit status is 130.
 
 Input may also be a numbered image directory; use `--fps` to set its playback
 rate. See `uv run python inference.py --help` for the full CLI reference.
@@ -109,10 +144,12 @@ For the architecture and experiments, see the [paper](https://arxiv.org/abs/2609
 ## Scope and Limitations
 
 - The runtime requires a CUDA GPU and uses one GPU per inference process.
-- Model inference is streaming, while the current reader and writer buffer the
-  entire clip in CPU memory.
+- Reading, inference and writing are all streaming, so memory use does not grow with the
+  length of the video.
+- 960x540 to 3840x2160 runs on a 16 GB GPU. It takes about 17 GiB of RAM, and on Windows
+  about 40 GiB of free virtual memory (RAM and page file), which also counts GPU memory.
 - Output preserves the input frame count but does not contain audio.
-- The script writes an MP4 and a JSON run report, and refuses to overwrite
+- The script writes a video and a JSON run report, and refuses to overwrite
   either existing output.
 
 ## Citation

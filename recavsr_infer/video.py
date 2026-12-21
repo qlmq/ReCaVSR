@@ -1,16 +1,12 @@
-"""Whole-video CPU I/O with blockwise model input; no cloud/runtime SDKs."""
+# Modified in this fork (2026-12-21): blocks are assembled from a stream of frames and
+# moved to the GPU piece by piece; reading and writing videos moved to media.py.
+"""Output size and blockwise model input."""
 
 from __future__ import annotations
 
 import math
-import re
-from collections.abc import Iterator
-from fractions import Fraction
-from pathlib import Path
 
-import av
 import cv2
-import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -44,130 +40,81 @@ def scaled_size(height, width, scale=4.0):
     return result
 
 
-def video_pixel_format(height, width):
-    # H.264 4:2:0 cannot encode odd dimensions. Preserve the exact raster using 4:4:4.
-    return "yuv420p" if height % 2 == 0 and width % 2 == 0 else "yuv444p"
-
-
-def read_video(
-    path: str | Path, *, fps: float | None = None, limit: int | None = None
-) -> tuple[np.ndarray, Fraction]:
-    """Read RGB uint8 [T,H,W,3] frames; --fps changes playback, not sampling."""
-    path = Path(path)
-    if fps is not None and (not math.isfinite(fps) or fps <= 0):
-        raise ValueError("FPS must be finite and positive.")
-    if limit is not None and limit < 1:
-        raise ValueError("Frame limit must be positive.")
-    if path.is_dir():
-        # Numeric frame order works for both 1.png/2.png/10.png and zero-padded names.
-        names = sorted(
-            (
-                p
-                for p in path.iterdir()
-                if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp"}
-            ),
-            key=lambda p: (
-                tuple(
-                    int(part) if part.isdigit() else part.lower()
-                    for part in re.split(r"(\d+)", p.name)
-                ),
-                p.name,
-            ),
+def enlarge_frames(frames, height, width, *, keep_input=False):
+    """Yield (page-locked uint8 [height,width,3] tensor, input frame or None)."""
+    for frame in frames:
+        enlarged = torch.empty((height, width, 3), dtype=torch.uint8, pin_memory=True)
+        cv2.resize(
+            frame,
+            (width, height),
+            dst=enlarged.numpy(),
+            interpolation=cv2.INTER_LINEAR,
         )
-        if limit is not None:
-            names = names[:limit]
-        frames = []
-        for name in names:
-            bgr = cv2.imread(str(name))
-            if bgr is None:
-                raise ValueError(f"Unreadable image: {name}")
-            frames.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-        rate = Fraction(str(fps or 25))
-    else:
-        frames = []
-        with av.open(str(path)) as video:
-            if not video.streams.video:
-                raise ValueError(f"Input contains no video stream: {path}")
-            stream = video.streams.video[0]
-            rate = Fraction(str(fps)) if fps else stream.average_rate
-            if rate is None:
-                raise ValueError("Input has no average frame rate; provide --fps.")
-            for frame in video.decode(stream):
-                frames.append(frame.to_ndarray(format="rgb24"))
-                if limit is not None and len(frames) >= limit:
-                    break
-    if not frames or len({f.shape for f in frames}) != 1 or rate <= 0:
-        raise ValueError(
-            "Input must contain equally-sized RGB frames and a positive frame rate."
+        yield enlarged, frame if keep_input else None
+
+
+def assemble_blocks(items):
+    """Group a video's frames into its blocks; yield (items, block length).
+
+    The first block is longer; the last one may hold fewer items than its length.
+    """
+    block, length = [], PREFIX_RGB_FRAMES
+    for item in items:
+        block.append(item)
+        if len(block) == length:
+            yield block, length
+            block, length = [], BODY_RGB_FRAMES
+    if block:
+        yield block, length
+
+
+class LQBlock:
+    """One block of enlarged input frames, as the model's normalized input.
+
+    The frames stay uint8 in page-locked CPU memory; ``tensor`` normalizes and
+    pads any range of them on the GPU when it is needed (at 4K the whole first
+    block in FP32 would hold 2 GiB while the transformer runs). A block that is
+    not full repeats its last frame; only valid frames are written out.
+    """
+
+    def __init__(self, frames, length, *, device):
+        if not 1 <= len(frames) <= length:
+            raise ValueError("Invalid temporal block.")
+        self.frames, self.length, self.device = frames, length, device
+        self.size = tuple(frames[0].shape[:2])
+        height, width = self.size
+        self.padding = (
+            (-width) % SPATIAL_TOKEN_STRIDE,
+            (-height) % SPATIAL_TOKEN_STRIDE,
         )
-    return np.stack(frames), rate
+        self.shape = (1, 3, length, height + self.padding[1], width + self.padding[0])
+
+    def tensor(self, dtype, start=0, stop=None):
+        """Frames [start, stop) as [1,3,T,H,W] in [-1,1], padded to the token grid."""
+        stop = self.length if stop is None else stop
+        height, width = self.size
+        pw, ph = self.padding
+        result = torch.empty(
+            (1, 3, stop - start, *self.shape[3:]), dtype=dtype, device=self.device
+        )
+        for index in range(start, stop):
+            if index >= len(self.frames) and index > start:
+                result[:, :, index - start] = result[:, :, index - start - 1]
+                continue
+            x = self.frames[min(index, len(self.frames) - 1)]
+            x = x.to(self.device, non_blocking=True).permute(2, 0, 1).unsqueeze(0)
+            x = x.to(torch.float32) / 127.5 - 1.0
+            if pw:
+                x = F.pad(x, (0, pw, 0, 0), mode="reflect" if pw < width else "replicate")
+            if ph:
+                x = F.pad(
+                    x, (0, 0, 0, ph), mode="reflect" if ph < height else "replicate"
+                )
+            result[:, :, index - start] = x
+        return result
 
 
-def block_schedule(total: int) -> Iterator[tuple[int, int, int]]:
-    """Yield (start, valid RGB frames, padded RGB frames) for one continuous session."""
-    if total < 1:
-        raise ValueError("A video must contain at least one frame.")
-    start = 0
-    while start < total:
-        block = PREFIX_RGB_FRAMES if start == 0 else BODY_RGB_FRAMES
-        valid = min(block, total - start)
-        yield start, valid, block
-        start += valid
-
-
-def prepare_block(frames, start, valid, block, *, device, scale=4.0):
-    # The final chunk repeats its last frame; only valid frames are written out.
-    chunk = frames[start : start + valid]
-    if start < 0 or len(chunk) != valid or valid < 1 or valid > block:
-        raise ValueError("Invalid temporal block.")
-    height, width = frames.shape[1:3]
-    srh, srw = scaled_size(height, width, scale)
-    enlarged = np.stack(
-        [cv2.resize(f, (srw, srh), interpolation=cv2.INTER_LINEAR) for f in chunk]
-    )
-    x = (
-        torch.from_numpy(enlarged)
-        .permute(3, 0, 1, 2)
-        .unsqueeze(0)
-        .to(device=device, dtype=torch.float32)
-    )
-    x = x / 127.5 - 1.0
-    if valid < block:
-        x = torch.cat((x, x[:, :, -1:].expand(-1, -1, block - valid, -1, -1)), 2)
-    ph, pw = (-srh) % SPATIAL_TOKEN_STRIDE, (-srw) % SPATIAL_TOKEN_STRIDE
-    if pw:
-        x = F.pad(x, (0, pw, 0, 0, 0, 0), mode="reflect" if pw < srw else "replicate")
-    if ph:
-        x = F.pad(x, (0, 0, 0, ph, 0, 0), mode="reflect" if ph < srh else "replicate")
-    return x
-
-
-def rgb_uint8(decoded: torch.Tensor, height: int, width: int) -> np.ndarray:
-    """Crop decoded [1,3,T,H,W] values in [-1,1] into RGB uint8 [T,H,W,3]."""
-    return (
-        ((decoded[0, :, :, :height, :width].float().clamp(-1, 1) + 1) * 127.5)
-        .round()
-        .to(torch.uint8)
-        .permute(1, 2, 3, 0)
-        .contiguous()
-        .cpu()
-        .numpy()
-    )
-
-
-def write_video(path: str | Path, frames: np.ndarray, rate: Fraction) -> None:
-    """Encode constant-FPS H.264 without audio; odd rasters retain all pixels."""
-    if not len(frames):
-        raise ValueError("Cannot write an empty video.")
-    with av.open(str(path), mode="w") as output:
-        stream = output.add_stream("libx264", rate=rate)
-        stream.width, stream.height = frames.shape[2], frames.shape[1]
-        stream.pix_fmt = video_pixel_format(stream.height, stream.width)
-        stream.options = {"crf": "18", "preset": "medium"}
-        for array in frames:
-            for packet in stream.encode(
-                av.VideoFrame.from_ndarray(array, format="rgb24")
-            ):
-                output.mux(packet)
-        for packet in stream.encode():
-            output.mux(packet)
+def quantize_rgb(rgb: torch.Tensor, white: int, dtype: torch.dtype) -> torch.Tensor:
+    """[3,H,W] values in [-1,1] -> integer RGB [H,W,3] with 1.0 at ``white``."""
+    x = rgb.permute(1, 2, 0).float().clamp(-1, 1)
+    return ((x + 1) * (white / 2)).round().to(dtype).contiguous()

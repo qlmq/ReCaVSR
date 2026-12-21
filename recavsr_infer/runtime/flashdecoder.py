@@ -1,3 +1,6 @@
+# Modified in this fork (2026-12-21): the LR condition may be an LQBlock, normalized on
+# the GPU one latent's frames at a time, and the compiled step has two input shapes
+# instead of four, so that it compiles twice.
 """Optional LR-conditioned FlashDecoder with explicit per-video streaming state."""
 
 from __future__ import annotations
@@ -10,6 +13,7 @@ import torch
 from safetensors.torch import load_file
 
 from ..models.flashdecoder.flashdecoder_wan22 import FlashDecoder, FlashDecoderState
+from ..video import LQBlock
 
 
 def load_flashdecoder(vae_config, checkpoint_path, *, device="cuda:0"):
@@ -108,6 +112,20 @@ class FlashDecoderSession:
         rgb, next_state = model.decode_step(latent_frame, state, lr_up=lr_up)
         return rgb, next_state.backbone, next_state.refinement
 
+    @staticmethod
+    def _last_group(caches):
+        """Only the part of the caches the next step reads: their second half once
+        they hold two groups of frames (the released window). The model would cut
+        them itself, but inputs of one shape and layout spare a third compilation."""
+        return tuple(
+            replace(
+                cache,
+                key=cache.key[:, :, -(cache.key.shape[2] // 2) :].clone(),
+                value=cache.value[:, :, -(cache.value.shape[2] // 2) :].clone(),
+            )
+            for cache in caches
+        )
+
     def _run_compiled_step(self, latent_frame, lr_up):
         rgb, backbone, refinement = self.decode_core(
             self.model,
@@ -117,6 +135,9 @@ class FlashDecoderSession:
             self.state.refinement,
             self.state.frame_index == 0,
         )
+        if self.state.frame_index > 0 and self.model.window_size == 2:
+            backbone = self._last_group(backbone)
+            refinement = self._last_group(refinement)
         self.state = replace(
             self.state,
             backbone=backbone,
@@ -137,7 +158,12 @@ class FlashDecoderSession:
         expected_frames = 4 * latents.shape[2] - (
             3 if self.state.frame_index == 0 else 0
         )
-        self.model._validate_lr(latents, lr_up, pixel_frames=expected_frames)
+        if isinstance(lr_up, LQBlock):
+            size = tuple(16 * n for n in latents.shape[-2:])
+            if lr_up.shape != (latents.shape[0], 3, expected_frames, *size):
+                raise ValueError("The LQ block does not match the latents.")
+        else:
+            self.model._validate_lr(latents, lr_up, pixel_frames=expected_frames)
         self.model._validate_state(
             self.state,
             batch_size=latents.shape[0],
@@ -148,20 +174,22 @@ class FlashDecoderSession:
         for i in range(latents.shape[2]):
             take = 1 if self.state.frame_index == 0 else 4
             raw = latents[:, :, i : i + 1].to(self.mean.dtype) * self.std + self.mean
+            if isinstance(lr_up, LQBlock):
+                lr = lr_up.tensor(self.mean.dtype, offset, offset + take)
+            else:
+                lr = lr_up[:, :, offset : offset + take]
             with torch.autocast(
                 device_type=raw.device.type,
                 dtype=torch.bfloat16,
                 enabled=raw.device.type == "cuda",
             ):
                 if self.compile_decoder:
-                    rgb = self._run_compiled_step(
-                        raw[:, :, 0], lr_up[:, :, offset : offset + take]
-                    )
+                    rgb = self._run_compiled_step(raw[:, :, 0], lr)
                 else:
                     rgb, self.state = self.model.decode_step(
                         raw[:, :, 0],
                         self.state,
-                        lr_up=lr_up[:, :, offset : offset + take],
+                        lr_up=lr,
                     )
             offset += take
             yield rgb.clamp(-1, 1)

@@ -1,8 +1,10 @@
+# Modified in this fork (2026-12-21): load_model can leave blocks in CPU memory.
 """Strict loading of a single, already-merged DiT safetensors checkpoint."""
 
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import torch
@@ -54,8 +56,27 @@ def validate_package(root: str | Path) -> None:
             raise ValueError(f"DiT checkpoint is missing {prefix} parameters.")
 
 
-def load_model(model_dir: str | Path, *, device="cuda:0") -> WanTransformer3DModel:
-    """Load one complete checkpoint strictly; no adapter merging or key rewriting."""
+def block_profile(root: str | Path) -> tuple[int, list[str]]:
+    """(bytes of one transformer block in BF16, the KV router's action per block)."""
+    root = Path(root)
+    config = json.loads((root / "model_config.json").read_text())
+    actions = config["static_kv_router"]["layer_actions"]
+    with safe_open(root / "transformer.safetensors", framework="pt") as stream:
+        sizes = [
+            math.prod(stream.get_slice(key).get_shape())
+            for key in stream.keys()
+            if key.startswith("blocks.")
+        ]
+    return 2 * sum(sizes) // len(actions), actions
+
+
+def load_model(
+    model_dir: str | Path, *, device="cuda:0", cpu_blocks=()
+) -> WanTransformer3DModel:
+    """Load one complete checkpoint strictly; no adapter merging or key rewriting.
+
+    The transformer blocks in ``cpu_blocks`` stay in CPU memory (for BlockStreamer).
+    """
     root = Path(model_dir)
     validate_package(root)
     config = json.loads((root / "model_config.json").read_text())
@@ -63,4 +84,11 @@ def load_model(model_dir: str | Path, *, device="cuda:0") -> WanTransformer3DMod
     state = load_file(root / "transformer.safetensors")
     model.load_state_dict(state, strict=True, assign=True)
     del state
-    return model.to(device=device, dtype=torch.bfloat16).eval().requires_grad_(False)
+    model = model.to(dtype=torch.bfloat16).eval().requires_grad_(False)
+    cpu_blocks = {index: model.blocks[index] for index in cpu_blocks}
+    for index in cpu_blocks:
+        model.blocks[index] = torch.nn.Identity()
+    model.to(device=device)
+    for index, block in cpu_blocks.items():
+        model.blocks[index] = block
+    return model

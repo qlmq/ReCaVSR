@@ -1,14 +1,20 @@
-"""Offline, single-GPU, model-streaming ReCaVSR inference."""
+# Modified in this fork (2026-12-21): input and output are streamed instead of held in
+# memory, output codec and pixel format options, color-managed input and output,
+# --progress-json events and "cancel" on stdin, and streaming of the DiT blocks' weights
+# from CPU memory (--dit-offload-blocks) so that 4K output fits on a 16 GB GPU.
+"""Offline, single-GPU, streaming ReCaVSR inference."""
 
 from __future__ import annotations
 
+import _thread
 import argparse
 import json
 import math
 import os
-import shutil
-import tempfile
+import sys
+import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -16,26 +22,56 @@ import numpy as np
 import torch
 from safetensors.torch import load_file
 
+from recavsr_infer.color import RGB48_WHITE, probe_colors
 from recavsr_infer.color_fix import adain_color_fix, wavelet_color_fix
+from recavsr_infer.encoding import VideoEncoder, add_video_encoder_args
+from recavsr_infer.media import (
+    FrameCount,
+    VideoWriter,
+    prefetch,
+    probe_input,
+    read_frames,
+)
 from recavsr_infer.runtime.constants import (
+    BODY_RGB_FRAMES,
     DEFAULT_SPATIAL_WINDOW,
     ROPE_WINDOW_LATENTS,
     SPATIAL_TOKEN_STRIDE,
 )
 from recavsr_infer.runtime.decoder import create_decoder_session, load_decoder
 from recavsr_infer.runtime.flashdecoder import decode_block
+from recavsr_infer.runtime.offload import (
+    BlockStreamer,
+    nvenc_bytes,
+    plan_offload,
+    spread,
+)
 from recavsr_infer.runtime.transformer import TransformerSession
 from recavsr_infer.video import (
-    block_schedule,
-    prepare_block,
-    read_video,
-    rgb_uint8,
+    LQBlock,
+    assemble_blocks,
+    enlarge_frames,
+    quantize_rgb,
     scaled_size,
     validate_scale,
-    video_pixel_format,
-    write_video,
 )
-from recavsr_infer.weights import load_model
+from recavsr_infer.weights import block_profile, load_model, validate_package
+
+PROGRESS_PREFIX = "@@progress "
+# Exit status of a canceled run (Ctrl+C, or "cancel" on stdin with --progress-json).
+CANCELED_EXIT_CODE = 130
+
+
+def offload_count(value):
+    if value == "auto":
+        return value
+    try:
+        count = int(value)
+    except ValueError:
+        count = -1
+    if count < 0:
+        raise argparse.ArgumentTypeError("expected auto or a count >= 0")
+    return count
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -47,7 +83,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Model directory (default: checkpoints).",
     )
     parser.add_argument("--input", required=True, type=Path)
-    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument(
+        "--output",
+        required=True,
+        type=Path,
+        help="Output video: .mp4, .mov or .mkv (.mkv only for --video-codec ffv1).",
+    )
     parser.add_argument(
         "--scale",
         type=float,
@@ -102,9 +143,34 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=("default", "reduce-overhead", "max-autotune-no-cudagraphs"),
         help="DiT compilation mode only; VAE compilation uses the default mode.",
     )
+    parser.add_argument(
+        "--dit-offload-blocks",
+        type=offload_count,
+        default="auto",
+        metavar="N",
+        help="How many of the 30 DiT blocks keep their weights in CPU memory and are "
+        "copied to the GPU as they run; the output is the same (default: auto, the "
+        "fewest that fit in the free GPU memory).",
+    )
+    parser.add_argument(
+        "--dit-offload-kv",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Keep the DiT blocks' KV caches in CPU memory too; needs all 30 blocks' "
+        "weights there (default: auto, only when the weights alone are not enough).",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--fps", type=float)
     parser.add_argument("--frames", type=int)
+    parser.add_argument(
+        "--progress-json",
+        action="store_true",
+        help=f"Also print machine-readable progress lines ('{PROGRESS_PREFIX}{{json}}') "
+        "with the events start, temporary, chunk (one per block) and done, and stop "
+        f"like Ctrl+C (exit status {CANCELED_EXIT_CODE}) when a 'cancel' line arrives "
+        "on stdin.",
+    )
+    add_video_encoder_args(parser)
     args = parser.parse_args(argv)
     if args.decoder == "flashdecoder" and args.decoder_checkpoint is None:
         args.decoder_checkpoint = args.model_dir / "flashdecoder.safetensors"
@@ -129,8 +195,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     report_path = args.output.with_suffix(args.output.suffix + ".json")
     if any(path.exists() or path.is_symlink() for path in (args.output, report_path)):
         parser.error("Output or its report already exists; choose a new output path.")
-    if args.output.suffix.lower() != ".mp4":
-        parser.error("Output must end in .mp4.")
+    try:
+        VideoEncoder.from_args(args).validate(args.output)
+    except ValueError as error:
+        parser.error(str(error))
     if not args.input.exists():
         parser.error(f"Input does not exist: {args.input}")
     if args.fps is not None and (not math.isfinite(args.fps) or args.fps <= 0):
@@ -140,168 +208,318 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def save_result(
-    output_path: Path, frames: np.ndarray, rate, report: dict[str, Any]
-) -> None:
-    """Encode locally, then publish without overwriting existing results.
+def watch_cancel():
+    """With --progress-json: a "cancel" line on stdin stops the run like Ctrl+C.
 
-    A failed copy removes only files created by this call, so a partial video
-    does not look like a completed result on the next run.
+    The KeyboardInterrupt is raised in the main thread once it is back in Python,
+    so the writer removes its temporary file.
     """
-    report_path = output_path.with_suffix(output_path.suffix + ".json")
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="recavsr-output-") as scratch:
-        staged = Path(scratch) / "output.mp4"
-        write_video(staged, frames, rate)
-        created = []
+    if sys.stdin is None:
+        return
+
+    def watch():
         try:
-            # Reserve both names before copying; 'x' also rejects broken symlinks.
-            with output_path.open("xb") as destination:
-                created.append((output_path, os.fstat(destination.fileno())))
-                with report_path.open("x", encoding="utf-8") as report_stream:
-                    created.append((report_path, os.fstat(report_stream.fileno())))
-                    with staged.open("rb") as source:
-                        shutil.copyfileobj(source, destination, 8 * 1024 * 1024)
-                    json.dump(report, report_stream, indent=2)
-        except BaseException:
-            for path, identity in reversed(created):
-                try:
-                    current = path.lstat()
-                    if (current.st_dev, current.st_ino) == (
-                        identity.st_dev,
-                        identity.st_ino,
-                    ):
-                        path.unlink()
-                except FileNotFoundError:
-                    pass
-            raise
+            for line in sys.stdin:
+                if line.strip() == "cancel":
+                    _thread.interrupt_main()
+                    return
+        except (OSError, ValueError):
+            pass
+
+    threading.Thread(target=watch, name="cancel-watch", daemon=True).start()
 
 
-def main() -> None:
-    args = parse_args()
+def print_line(text, stream=None):
+    # One write with the newline, so no other output lands inside the line.
+    stream = stream or sys.stdout
+    stream.write(text + "\n")
+    stream.flush()
+
+
+def emit_progress(enabled, event, **fields):
+    if enabled:
+        line = json.dumps({"event": event, **fields}, ensure_ascii=False)
+        print_line(PROGRESS_PREFIX + line)
+
+
+class StepTimer:
+    """GPU time of the DiT and decoder steps, summed as the steps finish."""
+
+    def __init__(self):
+        self.pending = deque()
+        self.dit_ms = self.decode_ms = 0.0
+
+    def add(self, dit_start, dit_end, decode_end):
+        self.pending.append((dit_start, dit_end, decode_end))
+        self.collect(wait=False)
+
+    def collect(self, wait=True):
+        while self.pending and (wait or self.pending[0][2].query()):
+            start, middle, end = self.pending.popleft()
+            end.synchronize()
+            self.dit_ms += start.elapsed_time(middle)
+            self.decode_ms += middle.elapsed_time(end)
+
+
+def output_frames(decoded, items, lq, offset, args, encoder):
+    """Decoded [1,3,T,H,W] frames, cropped, which start at frame ``offset`` of the
+    block -> integer RGB [H,W,3] tensors."""
+    white, dtype = (
+        (RGB48_WHITE, torch.uint16) if encoder.high_bit_depth else (255, torch.uint8)
+    )
+    if args.color_fix == "wavelet":
+        inputs = np.stack([original for _, original in items])
+        yield from wavelet_color_fix(decoded, inputs, white, dtype)
+        return
+    if args.color_fix == "adain":
+        frames, height, width = decoded.shape[-3:]
+        reference = lq.tensor(torch.float32, offset, offset + frames)
+        decoded = adain_color_fix(decoded, reference[..., :height, :width])
+    for index in range(decoded.shape[2]):
+        yield quantize_rgb(decoded[0, :, index], white, dtype)
+
+
+def plan_memory(args, height, width, encoder, device):
+    """Which part of the DiT stays in CPU memory, from the free GPU memory."""
+    validate_package(args.model_dir)
+    block_bytes, actions = block_profile(args.model_dir)
+    blocks = None if args.dit_offload_blocks == "auto" else args.dit_offload_blocks
+    if blocks is not None:
+        blocks = min(blocks, len(actions))
+    kv = None if args.dit_offload_kv == "auto" else args.dit_offload_kv == "on"
+    if args.decoder == "wan" and blocks is None and kv is None:
+        # Its memory use is not part of the estimate: leave it as much as possible.
+        blocks, kv = len(actions), True
+    torch.cuda.init()
+    reserve = nvenc_bytes(height, width) if encoder.spec.family == "nvenc" else 0
+    plan = plan_offload(
+        height=height + (-height) % SPATIAL_TOKEN_STRIDE,
+        width=width + (-width) % SPATIAL_TOKEN_STRIDE,
+        block_bytes=block_bytes,
+        actions=actions,
+        free=torch.cuda.mem_get_info(device)[0],
+        reserve=reserve,
+        blocks=blocks,
+        kv=kv,
+    )
+    print_line(f"Memory: {plan.describe()}")
+    plan.check_cpu_memory(reserve)
+    return plan
+
+
+def write_report(path: Path, report: dict[str, Any]) -> None:
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(report, stream, indent=2)
+
+
+def main(args) -> None:
     torch.set_num_threads(min(8, os.cpu_count() or 1))
     device = torch.device(args.device)
     if device.type != "cuda" or not torch.cuda.is_available():
         raise ValueError("This runtime requires an available CUDA device.")
     if device.index is not None and device.index >= torch.cuda.device_count():
         raise ValueError(f"CUDA device index is out of range: {device.index}")
-    frames, rate = read_video(args.input, fps=args.fps, limit=args.frames)
-    height, width = scaled_size(*frames.shape[1:3], args.scale)
-    # CPU I/O is intentionally offline; only the model and its caches stream.
-    # Keep both sessions alive across all chunks of this video.
-    with torch.inference_mode(), torch.cuda.device(device):
-        model = load_model(args.model_dir, device=device)
-        vae = load_decoder(
-            args.model_dir,
-            device=device,
-            channels_last=args.channels_last_decoder,
-            decoder=args.decoder,
-            checkpoint_path=args.decoder_checkpoint,
-        )
-        prompt = load_file(args.model_dir / "prompt.safetensors")["positive"]
-        transformer = TransformerSession(
-            model,
-            prompt,
-            height + (-height) % SPATIAL_TOKEN_STRIDE,
-            width + (-width) % SPATIAL_TOKEN_STRIDE,
-            seed=args.seed,
-            window=args.window,
-            compile_blocks=args.compile_blocks,
-            compile_mode=args.compile_mode,
-        )
-        decoder = create_decoder_session(vae, compile_decoder=args.compile_decoder)
-        output = np.empty((len(frames), height, width, 3), dtype=np.uint8)
-        events = []
-        torch.cuda.reset_peak_memory_stats(device)
-        torch.cuda.synchronize(device)
-        start_time = time.perf_counter()
-        for start, valid, block in block_schedule(len(frames)):
-            lq = prepare_block(
-                frames, start, valid, block, device=device, scale=args.scale
+    info = probe_input(args.input, args.fps)
+    height, width = scaled_size(info.height, info.width, args.scale)
+    encoder = VideoEncoder.from_args(args).for_size(height, width)
+    encoder.preflight(info.rate)
+    print_line(f"Encoder: {encoder.describe()}, BT.709 limited range")
+    colors = "RGB"
+    if not args.input.is_dir():
+        colors, hdr = probe_colors(args.input)
+        if hdr is not None:
+            print_line(
+                f"Warning: the input is HDR ({hdr}); it is processed as SDR and written "
+                "as BT.709 SDR, so its colors and brightness will be wrong.",
+                sys.stderr,
             )
-            dit_start, dit_end, decode_end = [
-                torch.cuda.Event(enable_timing=True) for _ in range(3)
-            ]
-            dit_start.record()
-            latent = transformer.step(lq)
-            dit_end.record()
-            remaining, offset = valid, start
-            for decoded in decode_block(decoder, latent, lq):
-                take = min(remaining, decoded.shape[2])
-                if take:
-                    rgb = decoded[:, :, :take, :height, :width]
-                    if args.color_fix == "wavelet":
-                        output[offset : offset + take] = wavelet_color_fix(
-                            rgb, frames[offset : offset + take]
-                        )
-                    else:
-                        if args.color_fix == "adain":
-                            # Decoder chunks are shorter than DiT chunks; align by
-                            # their absolute frame offset and exclude spatial padding.
-                            reference_start = offset - start
-                            reference = lq[
-                                :,
-                                :,
-                                reference_start : reference_start + take,
-                                :height,
-                                :width,
-                            ]
-                            rgb = adain_color_fix(rgb, reference)
-                        output[offset : offset + take] = rgb_uint8(rgb, height, width)
-                    offset += take
-                    remaining -= take
-            decode_end.record()
-            events.append((dit_start, dit_end, decode_end))
-            if remaining:
-                raise RuntimeError("Decoder returned too few frames.")
-            print(f"frames {start + valid}/{len(frames)}", flush=True)
-        torch.cuda.synchronize(device)
-        elapsed = time.perf_counter() - start_time
-        report = {
-            "input": str(args.input.resolve()),
-            "output": str(args.output.resolve()),
-            "frame_count": len(output),
-            "height": height,
-            "width": width,
-            "scale": args.scale,
-            "decoder_source": getattr(
-                vae, "decoder_source", {"type": "wan", "source": "model package"}
-            ),
-            "input_height": frames.shape[1],
-            "input_width": frames.shape[2],
-            "size_rounding": "round-half-up independently per dimension",
-            "pixel_format": video_pixel_format(height, width),
-            "fps": str(rate),
-            "settings": {
-                k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()
-            },
-            "model_dir": str(args.model_dir.resolve()),
-            "decoder": args.decoder,
-            "torch": torch.__version__,
-            "gpu": torch.cuda.get_device_name(device),
-            "rolling_rope": {
-                "interval": ROPE_WINDOW_LATENTS,
-                "origin": "max(0, current_start + current_frames - 22)",
-            },
-            "model_loop_seconds_including_preprocessing_and_cpu_copy": elapsed,
-            "dit_ms_including_first_use_compile": sum(
-                start.elapsed_time(end) for start, end, _ in events
-            ),
-            "decode_color_fix_and_cpu_copy_ms_including_first_use_compile": sum(
-                end.elapsed_time(decoded) for _, end, decoded in events
-            ),
-            "peak_allocated_gib": torch.cuda.max_memory_allocated(device) / 2**30,
-            "audio": "not copied",
-            "frame_rate_policy": "constant average input fps",
-        }
-    save_result(args.output, output, rate, report)
-    print(
-        json.dumps(
-            {k: v for k, v in report.items() if k != "settings"},
-            indent=2,
-        )
+    print_line(f"Input colors: {colors or 'unknown'}")
+    count = FrameCount(args.input)
+    emit = args.progress_json
+    total, exact = count.total(args.frames)
+    emit_progress(
+        emit,
+        "start",
+        input=str(args.input),
+        output=str(args.output),
+        total_frames=total,
+        total_exact=exact,
+    )
+    plan = plan_memory(args, height, width, encoder, device)
+    report_path = args.output.with_suffix(args.output.suffix + ".json")
+    # Only the blocks in flight are in memory: frames are decoded and enlarged ahead
+    # on one thread, and encoded on another. Both sessions live across all blocks.
+    frames = prefetch(
+        enlarge_frames(
+            read_frames(args.input, size=(info.height, info.width), limit=args.frames),
+            height,
+            width,
+            keep_input=args.color_fix == "wavelet",
+        ),
+        depth=BODY_RGB_FRAMES,
+    )
+    try:
+        with torch.inference_mode(), torch.cuda.device(device):
+            streamed = spread(plan.blocks, 30)
+            model = load_model(args.model_dir, device=device, cpu_blocks=streamed)
+            streamer = (
+                BlockStreamer(model.blocks, streamed, device) if streamed else None
+            )
+            vae = load_decoder(
+                args.model_dir,
+                device=device,
+                channels_last=args.channels_last_decoder,
+                decoder=args.decoder,
+                checkpoint_path=args.decoder_checkpoint,
+            )
+            prompt = load_file(args.model_dir / "prompt.safetensors")["positive"]
+            transformer = TransformerSession(
+                model,
+                prompt,
+                height + (-height) % SPATIAL_TOKEN_STRIDE,
+                width + (-width) % SPATIAL_TOKEN_STRIDE,
+                seed=args.seed,
+                window=args.window,
+                compile_blocks=args.compile_blocks,
+                compile_mode=args.compile_mode,
+                streamer=streamer,
+                stream_kv=plan.kv,
+            )
+            decoder = create_decoder_session(vae, compile_decoder=args.compile_decoder)
+            timer = StepTimer()
+            torch.cuda.reset_peak_memory_stats(device)
+            torch.cuda.synchronize(device)
+            start_time = time.perf_counter()
+            with VideoWriter(args.output, info.rate, encoder) as writer:
+                emit_progress(emit, "temporary", path=str(writer.temporary))
+                block_time = start_time
+                for index, (items, length) in enumerate(assemble_blocks(frames)):
+                    lq = LQBlock([frame for frame, _ in items], length, device=device)
+                    dit_start, dit_end, decode_end = [
+                        torch.cuda.Event(enable_timing=True) for _ in range(3)
+                    ]
+                    dit_start.record()
+                    latent = transformer.step(lq)
+                    dit_end.record()
+                    if index == 0:
+                        # The first block is three times as long as the others: give
+                        # back the memory only it needed, also for NVENC, which opens
+                        # with the first frame.
+                        torch.cuda.empty_cache()
+                    offset = 0
+                    for decoded in decode_block(decoder, latent, lq):
+                        take = min(len(items) - offset, decoded.shape[2])
+                        if take:
+                            for rgb in output_frames(
+                                decoded[:, :, :take, :height, :width],
+                                items[offset : offset + take],
+                                lq,
+                                offset,
+                                args,
+                                encoder,
+                            ):
+                                writer.write(rgb)
+                        offset += take
+                    del decoded, latent, lq
+                    decode_end.record()
+                    if index == 0:
+                        torch.cuda.empty_cache()
+                    timer.add(dit_start, dit_end, decode_end)
+                    if offset != len(items):
+                        raise RuntimeError("Decoder returned too few frames.")
+                    now = time.perf_counter()
+                    total, exact = count.total(args.frames, writer.frames)
+                    print_line(
+                        f"frames {writer.frames}" + (f"/{total}" if total else "")
+                    )
+                    emit_progress(
+                        emit,
+                        "chunk",
+                        index=index,
+                        frames=len(items),
+                        produced=writer.frames,
+                        seconds=round(now - block_time, 3),
+                        total_frames=total,
+                        total_exact=exact,
+                    )
+                    block_time = now
+                torch.cuda.synchronize(device)
+                elapsed = time.perf_counter() - start_time
+                timer.collect()
+                report = {
+                    "input": str(args.input.resolve()),
+                    "output": str(args.output.resolve()),
+                    "frame_count": writer.frames,
+                    "height": height,
+                    "width": width,
+                    "scale": args.scale,
+                    "decoder_source": getattr(
+                        vae,
+                        "decoder_source",
+                        {"type": "wan", "source": "model package"},
+                    ),
+                    "input_height": info.height,
+                    "input_width": info.width,
+                    "input_colors": colors,
+                    "size_rounding": "round-half-up independently per dimension",
+                    "pixel_format": encoder.resolved_pixel_format,
+                    "encoder": encoder.describe(),
+                    "output_colors": "BT.709 limited range",
+                    "fps": str(info.rate),
+                    "settings": {
+                        k: str(v) if isinstance(v, Path) else v
+                        for k, v in vars(args).items()
+                    },
+                    "model_dir": str(args.model_dir.resolve()),
+                    "decoder": args.decoder,
+                    "dit_blocks_in_cpu_memory": plan.blocks,
+                    "dit_kv_in_cpu_memory": plan.kv,
+                    "torch": torch.__version__,
+                    "gpu": torch.cuda.get_device_name(device),
+                    "rolling_rope": {
+                        "interval": ROPE_WINDOW_LATENTS,
+                        "origin": "max(0, current_start + current_frames - 22)",
+                    },
+                    "model_loop_seconds_including_preprocessing_and_cpu_copy": elapsed,
+                    "dit_ms_including_first_use_compile": timer.dit_ms,
+                    "decode_color_fix_and_cpu_copy_ms_including_first_use_compile": (
+                        timer.decode_ms
+                    ),
+                    "peak_allocated_gib": torch.cuda.max_memory_allocated(device)
+                    / 2**30,
+                    "peak_reserved_gib": torch.cuda.max_memory_reserved(device) / 2**30,
+                    "audio": "not copied",
+                    "frame_rate_policy": "constant average input fps",
+                }
+                write_report(report_path, report)
+                try:
+                    writer.finish()
+                except BaseException:
+                    report_path.unlink(missing_ok=True)
+                    raise
+    finally:
+        frames.close()
+    emit_progress(
+        emit,
+        "done",
+        frames=writer.frames,
+        fps=round(writer.frames / elapsed, 4),
+        output=str(args.output),
+        inference_seconds=round(elapsed, 3),
+        vram_peak_gib=round(report["peak_allocated_gib"], 2),
+        vram_reserved_peak_gib=round(report["peak_reserved_gib"], 2),
+    )
+    print_line(
+        json.dumps({k: v for k, v in report.items() if k != "settings"}, indent=2)
     )
 
 
 if __name__ == "__main__":
-    main()
+    arguments = parse_args()
+    if arguments.progress_json:
+        watch_cancel()
+    try:
+        main(arguments)
+    except KeyboardInterrupt:
+        print_line("\nCanceled", sys.stderr)
+        raise SystemExit(CANCELED_EXIT_CODE) from None

@@ -1,3 +1,5 @@
+# Modified in this fork (2026-12-21): forward_streaming normalizes and activates in
+# place, frame by frame, which cuts its peak memory without changing a value.
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -39,6 +41,23 @@ class ChannelRMSNorm3d(nn.Module):
             x_float.square().mean(dim=1, keepdim=True) + self.eps
         )
         return (normalized * self.weight).to(dtype=dtype)
+
+    def forward_inplace(self, x: torch.Tensor) -> torch.Tensor:
+        """The same values as ``forward``, overwriting ``x`` [1,C,T,H,W].
+
+        The mean is taken over the whole tensor at once: on the GPU its order
+        of summation, and so its rounding, depends on the tensor's shape. The
+        elementwise rest runs frame by frame, so one FP32 copy of ``x`` is the
+        only large temporary instead of four.
+        """
+        gain = torch.rsqrt(
+            x.float().square_().mean(dim=1, keepdim=True) + self.eps
+        )
+        for frame in range(x.shape[2]):
+            piece = x[:, :, frame : frame + 1]
+            normalized = piece.float().mul_(gain[:, :, frame : frame + 1])
+            piece.copy_(normalized * self.weight)
+        return x
 
 
 class CausalConv3d(nn.Conv3d):
@@ -236,8 +255,11 @@ class LQ4xProj(nn.Module):
         """Project a consecutive RGB chunk exactly as full-sequence forward."""
         _, _, _, height, width = self._validate_video(video)
         x = self._pixel_unshuffle(video)
-        x = self.act1(self.norm1(self.conv1.forward_streaming(x, state.conv1)))
-        x = self.act2(self.norm2(self.conv2.forward_streaming(x, state.conv2)))
+        del video  # the caller may have handed over its only reference
+        x = self.conv1.forward_streaming(x, state.conv1)
+        x = F.silu(self.norm1.forward_inplace(x), inplace=True)
+        x = self.conv2.forward_streaming(x, state.conv2)
+        x = F.silu(self.norm2.forward_inplace(x), inplace=True)
         return self._project_output(
             x,
             expected_frames=int(x.shape[2]),

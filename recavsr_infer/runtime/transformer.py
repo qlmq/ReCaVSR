@@ -1,3 +1,5 @@
+# Modified in this fork (2026-12-21): blocks may stream their weights and KV caches from
+# CPU memory (offload.py), the input may be an LQBlock, and temporaries are freed sooner.
 """Pure-tensor transformer blocks with per-video rolling state outside compile."""
 
 from __future__ import annotations
@@ -8,6 +10,7 @@ from torch.nn import functional as F
 
 from ..kernels.local_attention import paired_attention, sdpa_attention
 from ..kernels.native_norm import native_layer_norm, native_rms_norm
+from ..video import LQBlock
 from .cache import FixedKVCache
 from .constants import (
     BODY_LATENT_FRAMES,
@@ -113,7 +116,9 @@ class PreparedBlock(nn.Module):
             *self.window,
         )
         out = a.to_out[1](a.to_out[0](out.flatten(2).to(q.dtype)))
+        del norm, q
         hidden = (hidden.float() + out * gate).to(hidden.dtype)
+        del out
         a = b.attn2
         norm = self.layer_norm(b.norm2, hidden.float()).to(hidden.dtype)
         q = self.rms_norm(a.norm_q, a.to_q(norm)).unflatten(2, (a.heads, -1))
@@ -124,11 +129,20 @@ class PreparedBlock(nn.Module):
             dropout_p=0.0,
         ).transpose(1, 2)
         hidden = hidden + a.to_out[1](a.to_out[0](out.flatten(2).to(q.dtype)))
+        del norm, q, out
         norm = (self.layer_norm(b.norm3, hidden.float()) * (1 + cscale) + cshift).to(
             hidden.dtype
         )
-        hidden = (hidden.float() + b.ffn(norm).float() * cgate).to(hidden.dtype)
+        hidden = (hidden.float() + self.ffn(norm).float() * cgate).to(hidden.dtype)
         return hidden, k, v
+
+    def ffn(self, x):
+        if torch.compiler.is_compiling():
+            return self.block.ffn(x)
+        # The same as the module, with the activation in place: its input and
+        # output, 14336 wide, were the largest tensors of a block.
+        expand, _, project = self.block.ffn.net
+        return project(torch._C._nn.gelu_(expand.proj(x), approximate="tanh"))
 
 
 class TransformerSession:
@@ -151,6 +165,8 @@ class TransformerSession:
         compile_blocks=False,
         compile_mode="default",
         native_norms=False,
+        streamer=None,
+        stream_kv=False,
     ):
         if (
             height % SPATIAL_TOKEN_STRIDE
@@ -182,16 +198,22 @@ class TransformerSession:
             torch.tensor([INFERENCE_TIMESTEP], device=self.device),
             prompt.to(device=self.device, dtype=self.dtype),
         )
-        self.cores = [
-            PreparedBlock(
-                b,
-                self.conditioning,
-                self.rope,
-                window=window,
-                native_norms=native_norms,
-            ).eval()
-            for b in model.blocks
-        ]
+        self.streamer = streamer if streamer is not None else ()
+        self.cores = []
+        for index, block in enumerate(model.blocks):
+            if index in self.streamer:  # precomputing the cross-attention KV needs it
+                self.streamer.enter(index)
+            self.cores.append(
+                PreparedBlock(
+                    block,
+                    self.conditioning,
+                    self.rope,
+                    window=window,
+                    native_norms=native_norms,
+                ).eval()
+            )
+            if index in self.streamer:
+                self.streamer.leave(index)
         if compile_blocks:
             # Finite signatures: prefix, capacities 0/1/2/4/6 and distinct fill states.
             torch._dynamo.config.recompile_limit = 64
@@ -217,6 +239,8 @@ class TransformerSession:
             )
             for a in router.layer_actions
         ]
+        if stream_kv:
+            streamer.stream_caches(self.caches)
         self.lq_state = model.lq_proj.create_streaming_state()
         self.generator = torch.Generator(device=self.device).manual_seed(seed)
         self.latent_offset, self.previous_latents = 0, None
@@ -225,7 +249,8 @@ class TransformerSession:
     def step(
         self, lq: torch.Tensor, *, noise: torch.Tensor | None = None
     ) -> torch.Tensor:
-        """Consume [1,3,T,H,W] normalized RGB and return the next latent block."""
+        """Consume [1,3,T,H,W] normalized RGB (a tensor or an LQBlock) and return
+        the next latent block."""
         if self.use_cudagraphs:
             torch.compiler.cudagraph_mark_step_begin()
         frames = PREFIX_LATENT_FRAMES if self.latent_offset == 0 else BODY_LATENT_FRAMES
@@ -261,17 +286,29 @@ class TransformerSession:
         )
         hidden = m.patch_embedding(noise.to(self.dtype)).flatten(2).transpose(1, 2)
         hidden = hidden + m.lq_proj.forward_streaming(
-            lq.to(self.device, self.dtype), self.lq_state
+            lq.tensor(self.dtype)
+            if isinstance(lq, LQBlock)
+            else lq.to(self.device, self.dtype),
+            self.lq_state,
         )
+        if self.latent_offset == 0:
+            # The first block's projection takes more memory than anything after it;
+            # what it leaves cached does not fit the blocks' tensors.
+            torch.cuda.empty_cache()
         hidden = hidden + m.sr_proj(
             m.patch_embedding(recycle).flatten(2).transpose(1, 2)
         )
         origin, positions = self.rope.positions(self.latent_offset, frames)
         dummy = hidden.unflatten(2, (m.config.num_attention_heads, -1))
-        for core, cache in zip(self.cores, self.caches):
+        for index, (core, cache) in enumerate(zip(self.cores, self.caches)):
             history = cache.history(dummy, origin=origin)
+            if index in self.streamer:
+                self.streamer.enter(index)
             hidden, k, v = core(hidden, *history, positions)
+            if index in self.streamer:
+                self.streamer.leave(index)
             cache.commit(k, v, frames=frames, start=self.latent_offset)
+            del history, k, v  # not beside the next block's
         shift, scale = (
             m.scale_shift_table.unsqueeze(0) + self.conditioning.temb.unsqueeze(2)
         ).chunk(2, 2)

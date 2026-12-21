@@ -1,3 +1,5 @@
+# Modified in this fork (2026-12-21): the storage can be in page-locked CPU memory, copied
+# to the GPU by BlockStreamer (offload.py).
 """Fixed-storage KV retention; logical recent/anchor choices match ReCaVSR."""
 
 from __future__ import annotations
@@ -63,6 +65,27 @@ class FixedKVCache:
         self.frame_to_slot: dict[int, int] = {}
         self.next_latent_frame = 0
         self.signature = None
+        # With a copy stream the storage is in CPU memory, and BlockStreamer sets
+        # ``loaded`` to its copy on the GPU before each use.
+        self.copy_stream = self.arena = None
+        self.loaded = None
+
+    def _allocate(self, like, shape):
+        if self.copy_stream is None:
+            return like.new_empty(shape)
+        return self.arena.tensor(shape, like.dtype)
+
+    def _store(self, planes):
+        """Copy (destination, source) planes, off the GPU on the copy stream."""
+        if self.copy_stream is None:
+            for destination, source in planes:
+                destination.copy_(source)
+            return
+        self.copy_stream.wait_stream(torch.cuda.current_stream(self.copy_stream.device))
+        with torch.cuda.stream(self.copy_stream):
+            for destination, source in planes:
+                destination.copy_(source, non_blocking=True)
+                source.record_stream(self.copy_stream)
 
     def history(self, current, *, origin, train_frames=ROPE_WINDOW_LATENTS):
         """Expose physical buffers, slot IDs and positions relative to the RoPE origin."""
@@ -80,7 +103,10 @@ class FixedKVCache:
         )
         positions = mapped + (0,) * (self.capacity - len(ids))
         si, pi = _metadata(str(current.device), slots, positions)
-        return self.key, self.value, si, pi
+        key, value = (
+            (self.key, self.value) if self.copy_stream is None else self.loaded
+        )
+        return key, value, si, pi
 
     def commit(self, key, value, *, frames, start):
         """Copy only newly retained KV planes after a successful attention block."""
@@ -111,13 +137,15 @@ class FixedKVCache:
             return
         if self.key is None:
             shape = (key.shape[0], self.capacity * span, *key.shape[2:])
-            self.key, self.value = key.new_empty(shape), value.new_empty(shape)
+            self.key = self._allocate(key, shape)
+            self.value = self._allocate(value, shape)
         self.frame_to_slot = {
             i: s for i, s in self.frame_to_slot.items() if i in selected
         }
         free = iter(
             sorted(set(range(self.capacity)) - set(self.frame_to_slot.values()))
         )
+        planes = []
         for i in selected:
             if i in self.frame_to_slot:
                 continue
@@ -125,13 +153,12 @@ class FixedKVCache:
             offset = i - start
             if offset < 0:
                 raise RuntimeError("Retention tried to resurrect an evicted KV frame.")
-            self.key[:, slot * span : (slot + 1) * span].copy_(
-                key[:, offset * span : (offset + 1) * span]
-            )
-            self.value[:, slot * span : (slot + 1) * span].copy_(
-                value[:, offset * span : (offset + 1) * span]
-            )
+            stored = slice(slot * span, (slot + 1) * span)
+            current = slice(offset * span, (offset + 1) * span)
+            planes.append((self.key[:, stored], key[:, current]))
+            planes.append((self.value[:, stored], value[:, current]))
             self.frame_to_slot[i] = slot
+        self._store(planes)
 
     @property
     def frame_indices(self):
