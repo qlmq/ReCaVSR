@@ -3,8 +3,8 @@
 # refvsr_inference/progress.py (Apache License 2.0).
 """Progress lines for a front end, "cancel" on stdin, and how a canceled run ends.
 
-The same file in the RelayVSR and ReCaVSR forks: change both together. Only the
-standard library: the script imports this before PyTorch.
+The same file in the RelayVSR, ReCaVSR and SwiftVR forks: change them together.
+Only the standard library: the script imports this before PyTorch.
 """
 
 import _thread
@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import threading
+import traceback
 
 PROGRESS_PREFIX = "@@progress "
 # Exit status of a canceled run (Ctrl+C, or "cancel" on stdin with --progress-json).
@@ -63,6 +64,11 @@ def run(main, args, progress_json):
     CANCELED_EXIT_CODE, its temporary file already removed, without the interpreter's
     cleanup: that would wait for an encoder still at work (SVT-AV1 takes 12 s to stop
     at 4K) and for the page-locked memory to be freed.
+
+    An error ends it with exit status 1 after the traceback. When the error's message has
+    more than one line (PyTorch's out of CUDA memory with expandable segments adds the
+    driver's log, an encoder its own), a last line "<error's name>: <its first line>"
+    says what stopped it, for a front end that shows the last line of stderr.
     """
     try:
         if progress_json:
@@ -72,3 +78,11 @@ def run(main, args, progress_json):
         print_line("\nCanceled", sys.stderr)
         sys.stdout.flush()
         os._exit(CANCELED_EXIT_CODE)
+    except Exception as error:
+        sys.stdout.flush()
+        traceback.print_exc()
+        lines = [line.strip() for line in str(error).splitlines() if line.strip()]
+        if len(lines) > 1:
+            print_line(f"{type(error).__name__}: {lines[0]}", sys.stderr)
+        sys.stderr.flush()
+        raise SystemExit(1) from None

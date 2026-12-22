@@ -3,12 +3,12 @@
 # refvsr_inference/encoding.py (Apache License 2.0).
 """Output video encoders: the codec table, per-codec defaults and validation.
 
-The same file in the RelayVSR and ReCaVSR forks except for the part marked as the
-engine's below: change both together. The option names follow FlashVSR+
-(``--video-codec``, ``--video-preset``, ``--video-tune``, ...). libx264 defaults to
-the engine's original settings (below); the other codecs, which the originals do not
-have, to a quality that should be close to it (estimated, not measured). Tuning beyond
-that is up to the caller, through the options.
+The same file in the RelayVSR, ReCaVSR and SwiftVR forks except for the part marked as
+the engine's below: change them together. The option names follow FlashVSR+
+(``--video-codec``, ``--video-preset``, ``--video-tune``, ...). The engine's own codec
+defaults to its original settings (below); the other codecs, which the originals do
+not have, to a quality that should be close to it (estimated, not measured). Tuning
+beyond that is up to the caller, through the options.
 """
 
 from __future__ import annotations
@@ -29,10 +29,12 @@ import numpy as np
 
 from .color import tag_bt709
 
-# --- This engine's part; the rest of the file is the same in RelayVSR and ReCaVSR. ---
-# libx264 with nothing given: ReCaVSR's original settings (medium, CRF 18, no tune,
-# 8-bit 4:2:0).
+# --- This engine's part; the rest is the same in RelayVSR, ReCaVSR and SwiftVR. ---
+# With nothing given: ReCaVSR's original settings, libx264 medium, CRF 18, no tune,
+# 8-bit 4:2:0.
+DEFAULT_VIDEO_CODEC = "libx264"
 X264_PRESET = "medium"
+X265_PIXEL_FORMAT = "yuv420p10le"
 # --- End of the engine's part. ---
 
 X26X_PRESETS = (
@@ -119,7 +121,7 @@ CODECS = {
         params_option="x264-params", min_threads=0,
     ),
     "libx265": CodecSpec(
-        "x265", _X26X_FORMATS, "yuv420p10le", X26X_PRESETS, "medium", 20.0,
+        "x265", _X26X_FORMATS, X265_PIXEL_FORMAT, X26X_PRESETS, "medium", 20.0,
         tunes=X265_TUNES, tune="none",
         params_option="x265-params", params={"log-level": "warning"}, min_threads=1,
     ),
@@ -152,7 +154,6 @@ CODECS = {
     ),
 }
 VIDEO_CODECS = tuple(CODECS)
-DEFAULT_VIDEO_CODEC = "libx264"
 PIXEL_FORMATS = tuple(dict.fromkeys(name for spec in CODECS.values() for name in spec.pixel_formats))
 PRESETS = X26X_PRESETS + NVENC_PRESETS + SVTAV1_PRESETS
 TUNES = tuple(dict.fromkeys(name for spec in CODECS.values() for name in spec.tunes))

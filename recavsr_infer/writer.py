@@ -4,7 +4,7 @@
 """Video output: frames are encoded on a background thread into a temporary file next
 to the output, which is moved into place only when the video is complete.
 
-The same file in the RelayVSR and ReCaVSR forks: change both together.
+The same file in the RelayVSR, ReCaVSR and SwiftVR forks: change them together.
 """
 
 from __future__ import annotations
