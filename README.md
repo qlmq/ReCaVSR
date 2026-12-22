@@ -1,96 +1,83 @@
-<h1 align="center">ReCaVSR: One-Step Streaming Diffusion Video Super-Resolution<br>with Recycled Latents and Learned Cache Routing</h1>
+<div align="center">
 
-<p align="center">Xijun Wang · Xin Li · Suhang Yao · Zirui Lang · Bingchen Li · Zhibo Chen</p>
+<h1>ReCaVSR — 4K on a 16 GB GPU</h1>
 
-<p align="center">University of Science and Technology of China</p>
+<p>An unofficial fork of
+<a href="https://github.com/kopperx/ReCaVSR">ReCaVSR</a>
+for streaming video super-resolution up to 4K output on a consumer GPU.</p>
 
-<p align="center">
-  <a href="https://kopperx.github.io/ReCaVSR/">Project Page</a> ·
-  <a href="https://arxiv.org/abs/2609.37831">Paper</a> ·
-  <a href="https://huggingface.co/kopper/ReCaVSR">Pretrained Models</a> ·
-  <a href="https://github.com/kopperx/ReCaVSR">Code</a>
+<p>
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#options">Options</a> ·
+  <a href="docs/README_ORIGINAL.md">Original README</a>
 </p>
 
-ReCaVSR is a one-step streaming video super-resolution method built on Wan2.2. It
-reuses previously generated super-resolution latents, assigns different temporal
-cache scopes to transformer layers, and decodes with a low-resolution-conditioned
-FlashDecoder. This repository provides the inference code and links to pretrained
-weights.
+</div>
 
-> **This is a modified fork** of [kopperx/ReCaVSR](https://github.com/kopperx/ReCaVSR)
-> (Apache License 2.0). It streams its input and output, runs 4K output on a 16 GB GPU,
-> offers INT8 inference and more video codecs, handles color matrices and ranges, and reports progress to
-> other programs. The model and its weights are unchanged. Changed and added files say so
-> in their first lines.
+## Overview
 
-## Visual Results
+[ReCaVSR](https://kopperx.github.io/ReCaVSR/)
+([paper](https://arxiv.org/abs/2609.37831),
+[models](https://huggingface.co/kopper/ReCaVSR)) by Xijun Wang, Xin Li, Suhang Yao,
+Zirui Lang, Bingchen Li and Zhibo Chen is a one-step streaming video super-resolution
+method built on Wan2.2. The method, visual results and citation are in the
+[original README](docs/README_ORIGINAL.md).
 
-| Low-resolution input | ReCaVSR output (4×) |
-| :---: | :---: |
-| https://github.com/user-attachments/assets/e78d3868-b06e-4a57-b025-fac737351230 | https://github.com/user-attachments/assets/da6ef150-e0ce-4f4d-bbd5-afb0858c588f |
+This fork uses the same model and weights, and adds:
 
+- **4K on 16 GB:** 960x540 to 3840x2160 runs on a 16 GB GPU. Part of the transformer stays
+  in CPU memory when needed, without changing the output.
+- **Videos of any length:** reading and writing are streaming too, so memory use does not
+  grow with the length of the video.
+- **Optional INT8:** the transformer takes less time and GPU memory, and the output changes
+  slightly.
+- **Output height:** `--height 1080` or `--height 2160` instead of a scale factor.
+- **Correct colors:** the input's color matrix and range are followed, and the output is
+  tagged BT.709.
+- **Encoding:** H.264, HEVC, AV1 and lossless FFV1, on the CPU or with NVENC, in 8 or 10 bits.
+- **For front ends:** machine-readable progress, and canceling through stdin.
+- **Windows:** the lock file covers Windows as well as Linux.
 
-## Quick Start
+## Requirements
 
-**Requirements:** Linux x86-64 or Windows, Python 3.11–3.13, an NVIDIA GPU, and a CUDA
-13.2-compatible driver (this fork was tested on Windows only). Install [uv](https://docs.astral.sh/uv/getting-started/installation/)
-before running these commands.
+- Windows or Linux x86-64 (this fork was tested on Windows only)
+- An NVIDIA GPU and a driver that supports CUDA 13.2
+- For 4K output, 16 GB of GPU memory and about 17 GiB of RAM; on Windows also about 40 GiB
+  of free virtual memory (RAM and page file), which also counts GPU memory
+- [uv](https://docs.astral.sh/uv/getting-started/installation/) and Python 3.11–3.13
 
-1. Clone the repository and install the locked dependencies:
+## Quick start
+
+1. Clone this repository and install the locked dependencies:
 
    ```bash
-   git clone https://github.com/kopperx/ReCaVSR.git
+   git clone https://github.com/qlmq/ReCaVSR.git
    cd ReCaVSR
    uv sync --locked
    ```
 
-2. Download the default model weights into `checkpoints/`:
+2. Download the default model weights into `checkpoints/` (the optional Wan decoder and
+   other model directories are described in the
+   [original README](docs/README_ORIGINAL.md#pretrained-models)):
 
    ```bash
-   uvx hf download kopper/ReCaVSR \
-     transformer.safetensors prompt.safetensors flashdecoder.safetensors \
-     --local-dir checkpoints
+   uvx hf download kopper/ReCaVSR transformer.safetensors prompt.safetensors flashdecoder.safetensors --local-dir checkpoints
    ```
 
-3. Run a 31-frame preview:
+3. Upscale a video to 4K:
 
    ```bash
-   uv run python inference.py \
-     --input assets/demo/input.mp4 \
-     --output outputs/demo_preview_x4.mp4 \
-     --scale 4 \
-     --frames 31
+   uv run python inference.py --input input.mp4 --height 2160 --output output_4k.mp4
    ```
 
-Long videos are compiled by default, which makes the first run at an output size take
-minutes longer. `--no-compile-blocks --no-compile-decoder` turns that off. To
-process the full demo, omit `--frames` and choose a new `--output` path; the
-script does not overwrite existing results.
+   Without `--height` or `--scale` the output is 4× the input. For faster runs, add
+   `--dit-linear int8 --dit-attention int8`.
 
-## Pretrained Models
+The output has no audio. A JSON run report is written next to it, and existing files are not
+overwritten. Long videos are compiled by default, which makes the first run at an output size
+take minutes longer; `--no-compile-blocks --no-compile-decoder` turns that off.
 
-The [Hugging Face repository](https://huggingface.co/kopper/ReCaVSR) hosts the
-weights. The matching JSON configuration files are already in `checkpoints/`.
-
-| Weight file | Role | Needed for |
-| --- | --- | --- |
-| `transformer.safetensors` | Merged diffusion transformer | All runs |
-| `prompt.safetensors` | Prompt embedding | All runs |
-| `flashdecoder.safetensors` | Low-resolution-conditioned decoder | Default decoder |
-| `vae.safetensors` | Original Wan decoder | Optional `--decoder wan` |
-
-The transformer checkpoint is already merged; no adapter conversion is needed.
-If you use a different `--model-dir`, copy `model_config.json`, `vae_config.json`,
-and `flashdecoder_config.json` into it as well.
-
-For the optional Wan decoder, download its weight and pass `--decoder wan` to
-the inference command:
-
-```bash
-uvx hf download kopper/ReCaVSR vae.safetensors --local-dir checkpoints
-```
-
-## Inference Options
+## Options
 
 - `--scale 2` or `--scale 1.5` changes the spatial upscaling factor.
 - `--height 1080` or `--height 2160` sets the output height instead. The width follows the
@@ -122,13 +109,13 @@ The output is `.mp4`, `.mov` or `.mkv`, tagged BT.709 limited range.
 | `libx265` | `medium` | CRF 20 | `yuv420p10le` |
 | `hevc_nvenc` | `p5` | CQ 21 | `yuv420p10le` |
 | `h264_nvenc` | `p5` | CQ 19 | `yuv420p` |
-| `av1_nvenc` | `p5` | CQ 26 | `yuv420p10le` |
+| `av1_nvenc` (`.mp4` and `.mkv` only) | `p5` | CQ 26 | `yuv420p10le` |
 | `libsvtav1` (`.mp4` and `.mkv` only) | `6` (0–13, 0 is the slowest) | CRF 25 (0–63, whole numbers) | `yuv420p10le` |
-| `ffv1` (lossless, `.mkv` only) | – | – | `yuv420p10le` |
+| `ffv1` (lossless, `.mp4` and `.mkv` only) | – | – | `yuv420p10le` |
 
 The table shows each codec's defaults. `libx264` encodes as the original ReCaVSR does; the
-others are set to a quality estimated to be close to it. With an odd output width or height the default
-pixel format is 4:4:4; `hevc_nvenc`, `av1_nvenc` and `libsvtav1` cannot write such sizes.
+others are set to a quality estimated to be close to it. With an odd output width or height
+the default pixel format is 4:4:4; `hevc_nvenc`, `av1_nvenc` and `libsvtav1` cannot write such sizes.
 
 More encoder options:
 
@@ -143,9 +130,10 @@ More encoder options:
 
 A test encode before the models load reports options that the encoder does not accept.
 
-`libsvtav1` encodes AV1 on the CPU. It reserves about 3.5 GiB of memory at 1080p and 12 GiB
-at 4K, and still holds many frames when the last block is done: writing them took 13
-seconds at 1080p and 40 at 4K with preset 2, 3 and 8 with preset 6 (32 CPU threads).
+`libsvtav1` encodes AV1 on the CPU. It reserves about 2.7 GiB of memory at 1080p and 9.4 GiB
+at 4K (3.4 and 12.4 GiB with preset 2), and still holds many frames when the last block is
+done: writing them took 13 seconds at 1080p and 40 at 4K with preset 2, 3 and 8 with
+preset 6 (32 CPU threads).
 `--svtav1-params lp=2` reserves about 60% less, and is slower.
 
 The input's color matrix and range follow its tags; untagged video is read as BT.709 from
@@ -160,50 +148,13 @@ like Ctrl+C: the temporary file is removed and the exit status is 130.
 Input may also be a numbered image directory; use `--fps` to set its playback
 rate. See `uv run python inference.py --help` for the full CLI reference.
 
-## Method at a Glance
+## License and citation
 
-1. **Recycled latents:** predictions from earlier blocks provide local temporal
-   context to later blocks.
-2. **Layer-wise cache routing:** transformer layers use different history scopes
-   under a fixed cache budget.
-3. **LR-conditioned FlashDecoder:** low-resolution observations help decode the
-   generated latents efficiently.
+This fork is distributed under the same Apache License 2.0 as the original ReCaVSR (see
+[LICENSE](LICENSE)). Changed and added files say so in their first lines. It is not
+affiliated with or endorsed by the ReCaVSR authors. Model weights and demo footage remain
+subject to their respective licenses.
 
-For the architecture and experiments, see the [paper](https://arxiv.org/abs/2609.37831).
-
-## Scope and Limitations
-
-- The runtime requires a CUDA GPU and uses one GPU per inference process.
-- Reading, inference and writing are all streaming, so memory use does not grow with the
-  length of the video.
-- 960x540 to 3840x2160 runs on a 16 GB GPU. It takes about 17 GiB of RAM, and on Windows
-  about 40 GiB of free virtual memory (RAM and page file), which also counts GPU memory.
-- Output preserves the input frame count but does not contain audio.
-- The script writes a video and a JSON run report, and refuses to overwrite
-  either existing output.
-
-## Citation
-
-If ReCaVSR is useful in your research, please cite the paper:
-
-```bibtex
-@misc{wang2026recavsronestepstreamingdiffusion,
-  title={ReCaVSR: One-Step Streaming Diffusion Video Super-Resolution with Recycled Latents and Learned Cache Routing},
-  author={Xijun Wang and Xin Li and Suhang Yao and Zirui Lang and Bingchen Li and Zhibo Chen},
-  year={2026},
-  eprint={2609.37831},
-  archivePrefix={arXiv},
-  primaryClass={cs.CV},
-  url={https://arxiv.org/abs/2609.37831}
-}
-```
-
-## Acknowledgements
-
-This project builds on Wan and Hugging Face Diffusers. Color correction follows
-[StableSR](https://github.com/IceClear/StableSR).
-
-## License
-
-The code is released under the [Apache License 2.0](LICENSE). Model weights and
-demo footage remain subject to their respective licenses.
+If you use ReCaVSR in research, please cite the original paper (see
+[Citation](docs/README_ORIGINAL.md#citation)). The acknowledgements of the original are
+[there](docs/README_ORIGINAL.md#acknowledgements) too.
