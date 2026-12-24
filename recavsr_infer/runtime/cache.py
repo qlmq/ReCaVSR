@@ -1,5 +1,6 @@
 # Modified in this fork (2026-12-21): the storage can be in page-locked CPU memory, copied
 # to the GPU by BlockStreamer (offload.py), and values may be FP16 beside BF16 keys.
+# 2026-12-24: keys and values may also differ in their last dimensions.
 """Fixed-storage KV retention; logical recent/anchor choices match ReCaVSR."""
 
 from __future__ import annotations
@@ -96,9 +97,9 @@ class FixedKVCache:
 
     def history(self, current, *, origin, train_frames=ROPE_WINDOW_LATENTS):
         """Expose physical buffers, slot IDs and positions relative to the RoPE origin."""
-        batch, _, heads, dim = current.shape
+        batch, _, *rest = current.shape
         if self.key is None or not self.frame_to_slot:
-            empty = current.new_empty((batch, 0, heads, dim))
+            empty = current.new_empty((batch, 0, *rest))
             slots, positions = _metadata(str(current.device), (), ())
             return empty, empty, slots, positions
         ids = tuple(sorted(self.frame_to_slot))
@@ -117,17 +118,18 @@ class FixedKVCache:
 
     def commit(self, key, value, *, frames, start):
         """Copy only newly retained KV planes after a successful attention block."""
-        if key.ndim != 4 or value.ndim != 4:
-            raise ValueError("KV tensors must have shape [B,tokens,heads,head_dim].")
+        if key.ndim < 3 or value.ndim < 3:
+            raise ValueError("KV tensors must have shape [B,tokens or planes,...].")
         if key.device != value.device:
             raise ValueError("Key and value must share a device.")
-        if start != self.next_latent_frame or frames <= 0 or key.shape != value.shape:
+        if start != self.next_latent_frame or frames <= 0 or key.shape[:2] != value.shape[:2]:
             raise ValueError("KV commits must be consecutive, shape-matched blocks.")
         if key.shape[1] % frames:
             raise ValueError("KV length must contain complete spatial planes.")
         span = key.shape[1] // frames
         dtypes = (key.dtype, value.dtype)
-        signature = (key.shape[0], span, key.shape[2:], dtypes, key.device)
+        shapes = (key.shape[0], span, key.shape[2:], value.shape[2:])
+        signature = (*shapes, dtypes, key.device)
         if self.signature is not None and self.signature != signature:
             raise ValueError("KV geometry changed within a video; reset the state.")
         self.signature = signature
@@ -144,9 +146,9 @@ class FixedKVCache:
         if not self.capacity:
             return
         if self.key is None:
-            shape = (key.shape[0], self.capacity * span, *key.shape[2:])
-            self.key = self._allocate(key, shape)
-            self.value = self._allocate(value, shape)
+            tokens = (key.shape[0], self.capacity * span)
+            self.key = self._allocate(key, (*tokens, *key.shape[2:]))
+            self.value = self._allocate(value, (*tokens, *value.shape[2:]))
         self.frame_to_slot = {
             i: s for i, s in self.frame_to_slot.items() if i in selected
         }

@@ -1,5 +1,5 @@
 # Modified in this fork (2026-12-21): load_model can leave blocks in CPU memory and
-# quantize their linear layers to INT8.
+# quantize their linear layers to INT8. 2026-12-24: the LQ projection too.
 """Strict loading of a single, already-merged DiT safetensors checkpoint."""
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import load_file
 
+from .kernels.int8_conv import Int8LQProj
 from .kernels.int8_linear import QUANTIZED_WEIGHTS, quantize_block
 from .models.transformer_wan import WanRotaryPosEmbed, WanTransformer3DModel
 
@@ -82,12 +83,18 @@ def block_profile(
 
 
 def load_model(
-    model_dir: str | Path, *, device="cuda:0", cpu_blocks=(), int8_linear=False
+    model_dir: str | Path,
+    *,
+    device="cuda:0",
+    cpu_blocks=(),
+    int8_linear=False,
+    int8_lq_proj=False,
 ) -> WanTransformer3DModel:
     """Load one complete checkpoint strictly; no adapter merging or key rewriting.
 
     The transformer blocks in ``cpu_blocks`` stay in CPU memory (for BlockStreamer).
-    ``int8_linear`` quantizes the blocks' linear layers, on the GPU.
+    ``int8_linear`` quantizes the blocks' linear layers, on the GPU, and
+    ``int8_lq_proj`` the projection of the LQ frames.
     """
     root = Path(model_dir)
     validate_package(root)
@@ -102,6 +109,9 @@ def load_model(
             quantize_block(block.to(device))
             if index in cpu_blocks:
                 block.to("cpu")
+        torch.cuda.empty_cache()
+    if int8_lq_proj:
+        model.lq_proj = Int8LQProj(model.lq_proj.to(device))
         torch.cuda.empty_cache()
     cpu_blocks = {index: model.blocks[index] for index in cpu_blocks}
     for index in cpu_blocks:

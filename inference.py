@@ -2,10 +2,11 @@
 # memory, output codec and pixel format options, color-managed input and output,
 # --progress-json events and "cancel" on stdin, and streaming of the DiT blocks' weights
 # from CPU memory (--dit-offload-blocks) so that 4K output fits on a 16 GB GPU; INT8
-# linear layers and attention in the DiT (--dit-linear, --dit-attention); --height, and
-# torch.compile by default only where it saves time. 2026-12-22: PyTorch and the models
-# are imported after the arguments are checked and the cancel watch has started; the
-# writer and the progress lines are in their own modules, the same as RelayVSR's.
+# linear layers and attention in the DiT (--dit-linear, --dit-attention); --height.
+# 2026-12-22: PyTorch and the models are imported after the arguments are checked and the
+# cancel watch has started; the writer and the progress lines are in their own modules, the
+# same as RelayVSR's. 2026-12-24: INT8 for the LQ projection and FlashDecoder (--lq-proj,
+# --decoder-precision); torch.compile is off by default.
 """Offline, single-GPU, streaming ReCaVSR inference."""
 
 from __future__ import annotations
@@ -130,18 +131,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "faster and changes the output slightly (default: bf16).",
     )
     parser.add_argument(
+        "--lq-proj",
+        choices=("bf16", "int8"),
+        default="bf16",
+        help="Precision of the projection of the input frames into the DiT. int8 is "
+        "faster and changes the output slightly (default: bf16).",
+    )
+    parser.add_argument(
+        "--decoder-precision",
+        choices=("bf16", "int8"),
+        default="bf16",
+        help="Precision of FlashDecoder's linear layers and attention. int8 is faster "
+        "and changes the output slightly (default: bf16).",
+    )
+    parser.add_argument(
         "--compile-blocks",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Compile DiT blocks with torch.compile (default: if the video is long enough "
-        "for its size to make up for the slower start, and never with --dit-linear int8 "
-        "or --dit-attention int8, which do not support it).",
+        help="Compile DiT blocks with torch.compile: a few percent faster after a start "
+        "that takes much longer, for very long videos. Not with --dit-linear int8 or "
+        "--dit-attention int8 (default: off, unless --compile-mode is given).",
     )
     parser.add_argument(
         "--compile-decoder",
         action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Compile Wan or FlashDecoder (default: as for --compile-blocks).",
+        default=False,
+        help="Compile Wan or FlashDecoder. Not with --decoder-precision int8 "
+        "(default: off).",
     )
     parser.add_argument(
         "--channels-last-decoder",
@@ -187,15 +203,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.decoder == "flashdecoder" and args.decoder_checkpoint is None:
         args.decoder_checkpoint = args.model_dir / "flashdecoder.safetensors"
     int8 = "int8" in (args.dit_linear, args.dit_attention)
+    if args.decoder_precision == "int8":
+        if args.decoder != "flashdecoder":
+            parser.error("--decoder-precision int8 only applies to flashdecoder.")
+        if args.compile_decoder:
+            parser.error("--compile-decoder does not go with --decoder-precision int8.")
     if int8 and args.compile_blocks:
         parser.error(
             "--compile-blocks does not go with --dit-linear int8 or --dit-attention int8."
         )
-    # What is still None after this is up to compile_pays, once the size is known.
-    if args.compile_blocks is None and (int8 or args.compile_mode != "default"):
-        args.compile_blocks = not int8
-    if args.compile_decoder is None and int8:
-        args.compile_decoder = False
+    if args.compile_blocks is None:
+        args.compile_blocks = args.compile_mode != "default" and not int8
     if args.channels_last_decoder is None:
         args.channels_last_decoder = args.decoder == "wan"
     if args.decoder == "flashdecoder":
@@ -278,21 +296,11 @@ def output_frames(decoded, items, lq, offset, args, encoder):
         yield quantize_rgb(decoded[0, :, index], white, dtype)
 
 
-def compile_pays(frames, height, width):
-    """Whether torch.compile makes the whole run shorter (RTX 4070 Ti Super, with its
-    cache filled): it takes about 33 s longer to start, and saves 0.08 s per block of 8
-    frames at 1080p and 0.55 s at 4K. That is from about 3,300 and 460 frames on."""
-    if frames is None:
-        return True  # unknown length: probably not a short clip
-    saved = 0.08 * (height * width / (1080 * 1920)) ** 1.4
-    return frames / BODY_RGB_FRAMES * saved > 33
-
-
 def plan_memory(args, height, width, encoder, device):
     """Which part of the DiT stays in CPU memory, from the free GPU memory."""
     import torch
 
-    from recavsr_infer.runtime.offload import nvenc_bytes, plan_offload
+    from recavsr_infer.runtime.offload import MARGIN, free_gpu_memory, nvenc_bytes, plan_offload
     from recavsr_infer.weights import block_profile, validate_package
 
     validate_package(args.model_dir)
@@ -318,12 +326,30 @@ def plan_memory(args, height, width, encoder, device):
         width=width + (-width) % SPATIAL_TOKEN_STRIDE,
         block_bytes=block_bytes,
         actions=actions,
-        free=torch.cuda.mem_get_info(device)[0],
+        free=free_gpu_memory(device),
+        limit=torch.cuda.mem_get_info(device)[0],
         reserve=reserve,
         blocks=blocks,
         kv=kv,
+        int8=args.decoder == "flashdecoder" and all(
+            precision == "int8"
+            for precision in (
+                args.dit_linear, args.dit_attention, args.lq_proj, args.decoder_precision
+            )
+        ),
+        int8_attention=args.dit_attention == "int8",
     )
     print_line(f"Memory: {plan.describe()}")
+    needed = plan.peak + reserve + MARGIN
+    if needed > plan.free:
+        # Not an error: the driver pages other programs' memory out, but that can take
+        # longer than the work itself.
+        print_line(
+            f"Warning: this run needs about {needed / 2**30:.1f} GiB of GPU "
+            f"memory and other programs leave {plan.free / 2**30:.1f} GiB free; it may be "
+            "very slow or stand still until they are closed.",
+            sys.stderr,
+        )
     plan.check_cpu_memory(reserve, encoder.cpu_memory(height, width))
     return plan
 
@@ -381,12 +407,6 @@ def main(args) -> None:
         total_frames=total,
         total_exact=exact,
     )
-    if None in (args.compile_blocks, args.compile_decoder):
-        pays = compile_pays(total, height, width)
-        if args.compile_blocks is None:
-            args.compile_blocks = pays
-        if args.compile_decoder is None:
-            args.compile_decoder = pays
     compiled = [
         name
         for name, on in (("DiT", args.compile_blocks), ("decoder", args.compile_decoder))
@@ -415,6 +435,7 @@ def main(args) -> None:
                 device=device,
                 cpu_blocks=streamed,
                 int8_linear=args.dit_linear == "int8",
+                int8_lq_proj=args.lq_proj == "int8",
             )
             streamer = (
                 BlockStreamer(model.blocks, streamed, device) if streamed else None
@@ -425,6 +446,7 @@ def main(args) -> None:
                 channels_last=args.channels_last_decoder,
                 decoder=args.decoder,
                 checkpoint_path=args.decoder_checkpoint,
+                int8=args.decoder_precision == "int8",
             )
             prompt = load_file(args.model_dir / "prompt.safetensors")["positive"]
             transformer = TransformerSession(

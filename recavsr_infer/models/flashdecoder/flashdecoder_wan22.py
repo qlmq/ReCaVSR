@@ -1,3 +1,5 @@
+# Modified in this fork (2026-12-24): fused rotary embedding (the same values), and use_int8
+# for inference with INT8 blocks (_int8.py).
 """LR-conditioned streaming FlashDecoder-S for Wan2.2 latents.
 
 Inference-only adaptation of this project's trained FlashDecoder implementation.
@@ -20,6 +22,8 @@ from typing import ClassVar, Literal
 import torch
 import torch.nn.functional as F
 from torch import nn
+
+from ...kernels.fused import rotate_heads
 
 
 def _validate_spatial_window(window):
@@ -304,8 +308,14 @@ class _GroupedQueryAttention(nn.Module):
             value = torch.cat((cache.value, value), dim=2)
 
         raw_cache = _KVCache(key=key, value=value)
-        query = _RotaryEmbedding3D.apply(query, *query_rope)
-        rotated_key = _RotaryEmbedding3D.apply(key, *key_rope)
+        # The kernel's keys come in the queries' dtype, as _local_attention takes them.
+        rotated = rotate_heads(query, *query_rope, query.dtype)
+        if rotated is None:
+            rotated = _RotaryEmbedding3D.apply(query, *query_rope)
+        rotated_key = rotate_heads(key, *key_rope, query.dtype)
+        if rotated_key is None:
+            rotated_key = _RotaryEmbedding3D.apply(key, *key_rope)
+        query = rotated
 
         attended = _local_attention(query, rotated_key, value, **local_spec)
         attended = attended.transpose(1, 2).reshape(batch_size, num_tokens, self.dim)
@@ -385,6 +395,7 @@ class _StreamingTransformer(nn.Module):
         super().__init__()
         self.max_frames = max_frames
         self.rope = rope
+        self.int8 = False
         self.blocks = nn.ModuleList(
             [
                 _StreamingTransformerBlock(
@@ -407,10 +418,15 @@ class _StreamingTransformer(nn.Module):
         height: int,
         width: int,
         spatial_window_size,
+        first_frame: int = 0,
     ) -> tuple[torch.Tensor, tuple[_KVCache, ...]]:
         if len(caches) != len(self.blocks):
             raise ValueError(
                 f"Expected {len(self.blocks)} cache entries, got {len(caches)}."
+            )
+        if self.int8:
+            return self._forward_int8(
+                hidden_states, caches, current_frames, height, width, first_frame
             )
         if current_frames > self.max_frames:
             raise ValueError(
@@ -463,6 +479,31 @@ class _StreamingTransformer(nn.Module):
             )
             next_caches.append(next_cache)
         return hidden_states, tuple(next_caches)
+
+    def use_int8(self, frames: int) -> None:
+        """Inference on CUDA with ``frames`` frames per step: INT8 blocks (_int8.py)."""
+        from ._int8 import Int8Block
+
+        if self.max_frames != 2 * frames:
+            raise ValueError("INT8 blocks need a window of two groups of frames.")
+        for index, block in enumerate(self.blocks):
+            self.blocks[index] = Int8Block(block, frames=frames, shifted=index % 2 == 1)
+        self.int8 = True
+
+    def _forward_int8(self, hidden, caches, frames, height, width, first_frame):
+        from ...kernels.int8_qkv import rope_tables
+
+        rope = self.rope
+        frequencies = rope.temporal_inv_freq, rope.height_inv_freq, rope.width_inv_freq
+        tables = rope_tables(
+            frequencies, first_frame, frames, height, width, rope.head_dim // 2
+        )
+        hidden = hidden.contiguous()
+        new = []
+        for block, cache in zip(self.blocks, caches, strict=True):
+            hidden, cache = block(hidden, cache, tables, height, width)
+            new.append(cache)
+        return hidden, tuple(new)
 
     @staticmethod
     def _trim_cache(cache: _KVCache | None, keep_tokens: int) -> _KVCache | None:
@@ -748,6 +789,18 @@ class FlashDecoder(nn.Module):
         config.update(overrides)
         return cls(**config)
 
+    @torch.no_grad()
+    def use_int8(self) -> None:
+        """Inference on CUDA: INT8 linear layers and attention in the transformer blocks
+        and the layers after them (changes the output slightly)."""
+        from ...kernels.int8_linear import Int8Linear
+
+        self.backbone.use_int8(1)
+        self.temporal_refinement.use_int8(self.temporal_factor)
+        self.temporal_projection = Int8Linear(self.temporal_projection)
+        expand, _, project = self.spatial_projection
+        self.spatial_projection = nn.Sequential(Int8Linear(expand, silu=True), project)
+
     def init_state(self) -> FlashDecoderState:
         """Create an empty explicit streaming state."""
         return FlashDecoderState(
@@ -809,6 +862,7 @@ class FlashDecoder(nn.Module):
             height=height,
             width=width,
             spatial_window_size=self.spatial_window_size,
+            first_frame=state.frame_index,
         )
 
         hidden_states = self.temporal_projection(hidden_states)
@@ -833,6 +887,7 @@ class FlashDecoder(nn.Module):
             height=height,
             width=width,
             spatial_window_size=self.spatial_window_size,
+            first_frame=self.temporal_factor * state.frame_index,
         )
 
         pixels = self.spatial_projection(hidden_states)

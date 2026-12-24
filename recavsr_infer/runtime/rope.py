@@ -1,3 +1,4 @@
+# Modified in this fork (2026-12-24): rotary tables for the INT8 attention kernels.
 """Bounded fixed-end temporal RoPE; spatial positions keep the original grid."""
 
 from __future__ import annotations
@@ -81,6 +82,8 @@ class RollingRoPE:
             -1,
         ).reshape(1, 1, height * width, 1, head_dim)
         self._query_positions = {}
+        # Pairs of channels that turn with the frame and with the row (the rest: column).
+        self.pairs = self.temporal_dim // 2, self.spatial_dim // 2
 
     def positions(self, start: int, frames: int) -> tuple[int, torch.Tensor]:
         """Map absolute latent IDs into the checkpoint's bounded temporal interval."""
@@ -99,6 +102,18 @@ class RollingRoPE:
                 dtype=torch.int32,
             )
         return origin, self._query_positions[values]
+
+    def tables(self, start, frames):
+        """(cosines, sines) for the INT8 kernels: by absolute latent frame, row, column."""
+        from ..kernels.int8_qkv import rope_tables
+
+        device = self.temporal_cos.device
+        frequencies = [
+            10000.0 ** (-torch.arange(0, dim, 2, device=device).double() / dim)
+            for dim in (self.temporal_dim, self.spatial_dim, self.spatial_dim)
+        ]
+        half = self.spatial_cos.shape[-1] // 2
+        return rope_tables(frequencies, start, frames, self.height, self.width, half)
 
     def spatial(self, x):
         framed = x.reshape(

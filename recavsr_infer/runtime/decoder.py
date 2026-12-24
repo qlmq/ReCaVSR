@@ -1,4 +1,5 @@
 # Modified in this fork (2026-12-21): dropped a torch.compile option that torch 2.16 removed.
+# 2026-12-24: load_decoder can load FlashDecoder in INT8.
 """Per-video causal Wan decoder; completed RGB chunks need not remain on GPU."""
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ def load_decoder(
     channels_last=False,
     decoder="wan",
     checkpoint_path=None,
+    int8=False,
 ):
     if decoder not in ("wan", "flashdecoder"):
         raise ValueError(f"Unknown decoder: {decoder}")
@@ -34,7 +36,7 @@ def load_decoder(
     if decoder == "flashdecoder":
         from .flashdecoder import load_flashdecoder
 
-        return load_flashdecoder(config, checkpoint_path, device=device)
+        return load_flashdecoder(config, checkpoint_path, device=device, int8=int8)
     with torch.device("meta"):
         model = AutoencoderKLWan.from_config(config)
     model.load_state_dict(load_file(root / "vae.safetensors"), strict=True, assign=True)

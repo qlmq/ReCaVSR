@@ -1,18 +1,33 @@
 # Modified in this fork (2026-12-21): blocks may stream their weights and KV caches from
 # CPU memory (offload.py), the input may be an LQBlock, temporaries are freed sooner,
-# eager blocks use fused kernels, and linear layers and attention may be INT8.
+# eager blocks use fused kernels, and linear layers and attention may be INT8. 2026-12-24:
+# a path of its own for INT8 attention, an INT8 LQ projection, and contiguous tokens.
 """Pure-tensor transformer blocks with per-video rolling state outside compile."""
 
 from __future__ import annotations
+
+from functools import partial
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
 from ..kernels.fused import add_gated, can_rotate, modulate, rotate
-from ..kernels.int8_linear import Int8Linear, quantize
-from ..kernels.local_attention import paired_attention, sdpa_attention
-from ..kernels.local_attention_int8 import paired_attention_int8
+from ..kernels.int8_conv import Int8LQProj
+from ..kernels.int8_linear import Int8Linear, dequantize, quantize
+from ..kernels.int8_qkv import Int8QKV
+from ..kernels.local_attention import (
+    paired_attention,
+    paired_attention_eager,
+    sdpa_attention,
+)
+from ..kernels.local_attention_int8 import (
+    PromptKV,
+    cross_attention,
+    key_planes,
+    split_planes,
+    windowed_attention_int8,
+)
 from ..kernels.native_norm import native_layer_norm, native_rms_norm
 from ..video import LQBlock
 from .cache import FixedKVCache
@@ -49,6 +64,7 @@ class PreparedBlock(nn.Module):
         self.height, self.width = rope.height, rope.width
         self.window = tuple(window)
         self.native_norms = native_norms
+        self.reuse_past = False  # past keys are a copy, loaded for this block only
         # Window and grid dimensions are in tokens. A covering window uses SDPA.
         self.local = self.height > window[0] or self.width > window[1]
         # The released model uses one fixed timestep and prompt for the whole video.
@@ -59,6 +75,21 @@ class PreparedBlock(nn.Module):
         cross_k, cross_v = block.attn2.precompute_cross_attention_kv(
             conditioning.encoder_hidden_states
         )
+        # norm2 in FP32, where the INT8 kernels include it.
+        self.cross_weight = self.cross_bias = None
+        if self.int8_linear:
+            self.cross_weight, self.cross_bias = (
+                x.detach().to(torch.float32, copy=True)
+                for x in (block.norm2.weight, block.norm2.bias)
+            )
+        if int8_attention:
+            a = block.attn1
+            self.prepare = Int8QKV(
+                a.heads, a.heads, cross_k.shape[-1], (a.norm_q, a.norm_k, None),
+                rope.pairs,
+            )  # fmt: skip
+            self.prompt, self.mean_key = PromptKV(cross_k, cross_v), None
+            return
         self.register_buffer("cross_k", cross_k)
         self.register_buffer("cross_v", cross_v)
         self.register_buffer("spatial_cos", rope.spatial_cos)
@@ -95,6 +126,69 @@ class PreparedBlock(nn.Module):
         normed = self.layer_norm(module, hidden.float())
         return modulate(normed, scale, shift, hidden.dtype)
 
+    def add(self, module, x, hidden, gate=None):
+        """hidden + module(x) * gate, for the last linear layer of an attention or FFN;
+        INT8 layers do it all in one kernel."""
+        if self.int8_linear:
+            return module(x, residual=hidden, gate=None if gate is None else gate.reshape(-1))
+        if gate is None:
+            return hidden + module(x)
+        return add_gated(hidden, module(x), gate)
+
+    def forward_int8(self, hidden, past_key, past_value, slots, tables):
+        """``forward`` with INT8 attention. ``tables`` are the rotary embedding's for the
+        new frames; the returned keys and values are planes by frame."""
+        b = self.block
+        shift, scale, gate, cshift, cscale, cgate = [
+            part.squeeze(2) for part in self.modulation.chunk(6, dim=2)
+        ]
+        a = b.attn1
+        norm = self.modulated(b.norm1, hidden, scale, shift)
+        if a.fused_projections:
+            projected = a.to_qkv(norm)
+        else:
+            projected = torch.cat((a.to_q(norm), a.to_k(norm), a.to_v(norm)), -1)
+        del norm
+        span, heads, dim = self.height * self.width, self.prepare.heads, self.prepare.dim
+        geometry = (hidden.shape[1] // span, self.height, self.width)
+        if self.mean_key is None:
+            self.mean_key = self.prepare.mean_key(projected, tables, *geometry)
+        key = key_planes(geometry[0], heads, span, dim, hidden.device)
+        value = torch.empty(
+            (1, geometry[0], heads * span, dim), dtype=torch.float16, device=hidden.device
+        )
+        query, query_scale = self.prepare(
+            projected, tables, self.mean_key, *geometry, split_planes(key, heads, span, dim),
+            value, key.shape[2], key.shape[2] // 4, heads * span * dim, span,
+        )  # fmt: skip
+        del projected
+        out = windowed_attention_int8(
+            query, query_scale, key, value, past_key, past_value, slots,
+            height=self.height, width=self.width, window=self.window,
+        )  # fmt: skip
+        del query, query_scale
+        out = out if self.int8_linear else dequantize(out)
+        hidden = self.add(a.to_out[0], out, hidden, gate)
+        a = b.attn2
+        out = cross_attention(a.to_q(self.cross_norm(hidden)), a.norm_q, self.prompt)
+        out = out if self.int8_linear else dequantize(out)
+        hidden = self.add(a.to_out[0], out, hidden)
+        del out
+        norm = self.modulated(b.norm3, hidden, cscale, cshift)
+        return self.ffn(norm, hidden, cgate), key, value
+
+    def cross_norm(self, hidden):
+        """norm2: a tensor, or the input of an Int8Linear."""
+        norm = self.block.norm2
+        if self.int8_linear:
+            return quantize(hidden, (norm.eps, self.cross_weight, self.cross_bias))
+        if self.native_norms or torch.compiler.is_compiling():
+            return self.layer_norm(norm, hidden.float()).to(hidden.dtype)
+        # It computes in FP32 also for BF16 tensors: the same values.
+        return F.layer_norm(
+            hidden, norm.normalized_shape, norm.weight, norm.bias, norm.eps
+        )
+
     def forward(
         self, hidden, past_key, past_value, slots, past_positions, query_positions
     ):
@@ -114,10 +208,11 @@ class PreparedBlock(nn.Module):
         q = self.spatial(self.rms_norm(a.norm_q, q).unflatten(2, (a.heads, -1)))
         k = self.spatial(self.rms_norm(a.norm_k, k).unflatten(2, (a.heads, -1)))
         v = v.unflatten(2, (a.heads, -1))
-        if self.int8_attention:
-            attention, v = paired_attention_int8, v.to(torch.float16)
-        else:
-            attention = paired_attention if self.local else sdpa_attention
+        attention = paired_attention if self.local else sdpa_attention
+        if self.local and not torch.compiler.is_compiling():
+            attention = partial(
+                paired_attention_eager, reuse_query=True, reuse_past=self.reuse_past
+            )
         out = attention(
             q,
             k,
@@ -133,34 +228,34 @@ class PreparedBlock(nn.Module):
             self.width,
             *self.window,
         )
-        out = a.to_out[1](a.to_out[0](out.flatten(2).to(q.dtype)))
-        del norm, q
-        hidden = add_gated(hidden, out, gate)
-        del out
+        del norm
+        hidden = self.add(a.to_out[0], out.flatten(2), hidden, gate)
+        del q, out
         a = b.attn2
-        norm = self.layer_norm(b.norm2, hidden.float()).to(hidden.dtype)
-        q = self.rms_norm(a.norm_q, a.to_q(norm)).unflatten(2, (a.heads, -1))
+        q = self.rms_norm(a.norm_q, a.to_q(self.cross_norm(hidden)))
+        q = q.unflatten(2, (a.heads, -1))
         out = F.scaled_dot_product_attention(
             q.transpose(1, 2),
             self.cross_k.transpose(1, 2),
             self.cross_v.transpose(1, 2),
             dropout_p=0.0,
         ).transpose(1, 2)
-        hidden = hidden + a.to_out[1](a.to_out[0](out.flatten(2).to(q.dtype)))
-        del norm, q, out
+        hidden = self.add(a.to_out[0], out.flatten(2), hidden)
+        del q, out
         norm = self.modulated(b.norm3, hidden, cscale, cshift)
-        hidden = add_gated(hidden, self.ffn(norm), cgate)
-        return hidden, k, v
+        return self.ffn(norm, hidden, cgate), k, v
 
-    def ffn(self, x):
+    def ffn(self, x, hidden, gate):
+        """hidden + ffn(x) * gate."""
         if torch.compiler.is_compiling():
-            return self.block.ffn(x)
+            return add_gated(hidden, self.block.ffn(x), gate)
+        expand, _, project = self.block.ffn.net
         if self.int8_linear:  # the first layer includes the activation
-            return self.block.ffn.net[2](self.block.ffn.net[0](x))
+            return self.add(project, expand(x), hidden, gate)
         # The same as the module, with the activation in place: its input and
         # output, 14336 wide, were the largest tensors of a block.
-        expand, _, project = self.block.ffn.net
-        return project(torch._C._nn.gelu_(expand.proj(x), approximate="tanh"))
+        inner = torch._C._nn.gelu_(expand.proj(x), approximate="tanh")
+        return self.add(project, inner, hidden, gate)
 
 
 class TransformerSession:
@@ -221,6 +316,7 @@ class TransformerSession:
             int8_attention or isinstance(model.blocks[0].ffn.net[2], Int8Linear)
         ):
             raise ValueError("INT8 blocks cannot be compiled.")
+        self.int8_attention = int8_attention
         self.streamer = streamer if streamer is not None else ()
         self.cores = []
         for index, block in enumerate(model.blocks):
@@ -264,6 +360,8 @@ class TransformerSession:
         ]
         if stream_kv:
             streamer.stream_caches(self.caches)
+            for core in self.cores:
+                core.reuse_past = True
         self.lq_state = model.lq_proj.create_streaming_state()
         self.generator = torch.Generator(device=self.device).manual_seed(seed)
         self.latent_offset, self.previous_latents = 0, None
@@ -307,13 +405,19 @@ class TransformerSession:
             if self.previous_latents is None
             else self.previous_latents
         )
+        # Contiguous tokens: added to a transposed view, every block's tokens would keep
+        # that layout, which the fused kernels do not take (the values are the same).
         hidden = m.patch_embedding(noise.to(self.dtype)).flatten(2).transpose(1, 2)
-        hidden = hidden + m.lq_proj.forward_streaming(
-            lq.tensor(self.dtype)
-            if isinstance(lq, LQBlock)
-            else lq.to(self.device, self.dtype),
-            self.lq_state,
-        )
+        hidden = hidden.contiguous()
+        if isinstance(m.lq_proj, Int8LQProj):
+            hidden = m.lq_proj.forward_streaming(lq, self.lq_state, residual=hidden)
+        else:
+            hidden = hidden + m.lq_proj.forward_streaming(
+                lq.tensor(self.dtype)
+                if isinstance(lq, LQBlock)
+                else lq.to(self.device, self.dtype),
+                self.lq_state,
+            )
         if self.latent_offset == 0:
             # The first block's projection takes more memory than anything after it;
             # what it leaves cached does not fit the blocks' tensors.
@@ -323,11 +427,16 @@ class TransformerSession:
         )
         origin, positions = self.rope.positions(self.latent_offset, frames)
         dummy = hidden.unflatten(2, (m.config.num_attention_heads, -1))
+        if self.int8_attention:
+            tables = self.rope.tables(self.latent_offset, frames)
         for index, (core, cache) in enumerate(zip(self.cores, self.caches)):
             history = cache.history(dummy, origin=origin)
             if index in self.streamer:
                 self.streamer.enter(index)
-            hidden, k, v = core(hidden, *history, positions)
+            if self.int8_attention:
+                hidden, k, v = core.forward_int8(hidden, *history[:3], tables)
+            else:
+                hidden, k, v = core(hidden, *history, positions)
             if index in self.streamer:
                 self.streamer.leave(index)
             cache.commit(k, v, frames=frames, start=self.latent_offset)

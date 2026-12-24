@@ -1,6 +1,7 @@
 # Modified in this fork (2026-12-21): blocks are assembled from a stream of frames and
 # moved to the GPU piece by piece; reading and writing videos moved to media.py; an
 # output size can come from its height. 2026-12-22: the output size moved to sizing.py.
+# 2026-12-24: LQBlock.tokens, the frames in INT8 for int8_conv.py.
 """Blockwise model input."""
 
 from __future__ import annotations
@@ -84,6 +85,31 @@ class LQBlock:
                 )
             result[:, :, index - start] = x
         return result
+
+    def tokens(self, patch):
+        """The frames as INT8 [T * rows * columns, 3 * patch * patch], value - 128: a
+        token per square of ``patch`` pixels, channel by channel, padded as ``tensor``."""
+        pw, ph = self.padding
+        height, width = self.shape[3:]
+        result = torch.empty(
+            (self.length, height // patch, width // patch, 3 * patch * patch),
+            dtype=torch.int8, device=self.device,
+        )  # fmt: skip
+        for index in range(self.length):
+            if index >= len(self.frames):
+                result[index] = result[index - 1]
+                continue
+            x = self.frames[index].to(self.device, non_blocking=True).permute(2, 0, 1)
+            for axis, amount in ((2, pw), (1, ph)):
+                if amount:  # the pixels before the edge, mirrored, or the edge repeated
+                    size = x.shape[axis]
+                    place = torch.arange(size + amount, device=self.device)
+                    mirrored = 2 * (size - 1) - place if amount < size else size - 1
+                    x = x.index_select(axis, torch.where(place < size, place, mirrored))
+            x = x.reshape(3, height // patch, patch, width // patch, patch)
+            x = x.permute(1, 3, 0, 2, 4).flatten(2)
+            result[index] = (x ^ 128).view(torch.int8)
+        return result.flatten(0, 2)
 
 
 def quantize_rgb(rgb: torch.Tensor, white: int, dtype: torch.dtype) -> torch.Tensor:

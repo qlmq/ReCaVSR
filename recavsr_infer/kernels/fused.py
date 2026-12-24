@@ -2,7 +2,7 @@
 # like the rest of ReCaVSR (see LICENSE). Adapted from the RelayVSR fork's
 # refvsr_inference/models/wan/_rope_triton.py and _modulation_triton.py (Apache
 # License 2.0).
-"""One-pass versions of the DiT blocks' elementwise arithmetic for eager inference.
+"""One-pass versions of the models' elementwise arithmetic for eager inference.
 
 The eager code computes in FP32 and writes every step to memory: a rotary embedding
 takes eight kernels, ``(normed * (1 + scale) + shift)`` and ``(hidden + output * gate)``
@@ -22,6 +22,7 @@ _ROWS, _COLUMNS = 8, 512  # per program of _scale_add
 @triton.jit
 def _rotate(
     X, COS, SIN, OUT, T, H, x_batch_stride, x_token_stride, x_head_stride, table_stride,
+    token_stride, head_stride,
     HALF: tl.constexpr, BT: tl.constexpr,
 ):  # fmt: skip
     batch = tl.program_id(1).to(tl.int64)
@@ -32,7 +33,7 @@ def _rotate(
     cosine = tl.load(COS + tokens * table_stride + pairs, valid, 0.0)
     sine = tl.load(SIN + tokens * table_stride + pairs, valid, 0.0)
     source = X + batch * x_batch_stride + tokens * x_token_stride + pairs
-    target = OUT + (batch * T + tokens) * H * (2 * HALF) + pairs
+    target = OUT + batch * T * H * (2 * HALF) + tokens * token_stride + pairs
     dtype = OUT.dtype.element_ty
     for _ in range(0, H):
         first = tl.load(source, valid, 0.0).to(tl.float32)
@@ -40,7 +41,7 @@ def _rotate(
         tl.store(target, (first * cosine - second * sine).to(dtype), valid)
         tl.store(target + 1, (first * sine + second * cosine).to(dtype), valid)
         source += x_head_stride
-        target += 2 * HALF
+        target += head_stride
 
 
 def can_rotate(tensor, cosines, sines):
@@ -69,7 +70,34 @@ def rotate(tensor, cosines, sines):
     with torch.cuda.device(tensor.device):
         _rotate[(triton.cdiv(tokens, _TOKENS), batch)](
             tensor, cosines, sines, output, tokens, heads,
-            tensor.stride(0), tensor.stride(1), tensor.stride(2), dim,
+            tensor.stride(0), tensor.stride(1), tensor.stride(2), dim, heads * dim, dim,
+            dim // 2, _TOKENS, num_warps=4, enable_fp_fusion=False,
+        )  # fmt: skip
+    return output
+
+
+def rotate_heads(tensor, cosines, sines, dtype):
+    """tensor [B,H,T,D] (any strides, D contiguous), rotated in FP32 with tables [T,D],
+    contiguous in ``dtype``; None if the kernel does not apply."""
+    batch, heads, tokens, dim = tensor.shape
+    if (
+        torch.compiler.is_compiling()
+        or torch.is_grad_enabled()
+        or not tensor.is_cuda
+        or tensor.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+        or tensor.stride(-1) != 1
+        or dim % 2
+        or triton.next_power_of_2(dim // 2) != dim // 2
+        or not cosines.shape == sines.shape == (tokens, dim)
+        or not cosines.dtype == sines.dtype == torch.float32
+        or not (cosines.is_contiguous() and sines.is_contiguous())
+    ):
+        return None
+    output = torch.empty(tensor.shape, dtype=dtype, device=tensor.device)
+    with torch.cuda.device(tensor.device):
+        _rotate[(triton.cdiv(tokens, _TOKENS), batch)](
+            tensor, cosines, sines, output, tokens, heads,
+            tensor.stride(0), tensor.stride(2), tensor.stride(1), dim, dim, tokens * dim,
             dim // 2, _TOKENS, num_warps=4, enable_fp_fusion=False,
         )  # fmt: skip
     return output

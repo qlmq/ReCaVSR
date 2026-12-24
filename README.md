@@ -29,8 +29,8 @@ This fork uses the same model and weights, and adds:
   in CPU memory when needed, without changing the output.
 - **Videos of any length:** reading and writing are streaming too, so memory use does not
   grow with the length of the video.
-- **Optional INT8:** the transformer takes less time and GPU memory, and the output changes
-  slightly.
+- **Optional INT8:** the whole model can run in INT8, in about a third of the time per frame
+  and with less GPU memory. The output changes slightly.
 - **Output height:** `--height 1080` or `--height 2160` instead of a scale factor.
 - **Correct colors:** the input's color matrix and range are followed, and the output is
   tagged BT.709.
@@ -71,11 +71,10 @@ This fork uses the same model and weights, and adds:
    ```
 
    Without `--height` or `--scale` the output is 4× the input. For faster runs, add
-   `--dit-linear int8 --dit-attention int8`.
+   `--dit-linear int8 --dit-attention int8 --lq-proj int8 --decoder-precision int8`.
 
 The output has no audio. A JSON run report is written next to it, and existing files are not
-overwritten. Long videos are compiled by default, which makes the first run at an output size
-take minutes longer; `--no-compile-blocks --no-compile-decoder` turns that off.
+overwritten. The first run takes 30 to 70 seconds longer, to compile the kernels.
 
 ## Options
 
@@ -86,16 +85,19 @@ take minutes longer; `--no-compile-blocks --no-compile-decoder` turns that off.
 - `--color-fix wavelet` or `--color-fix adain` enables color correction.
 - `--model-dir /path/to/checkpoints` selects another model directory.
 - `--frames 31` limits the run to a short preview.
-- `--dit-linear int8 --dit-attention int8` compute the transformer's linear layers and
-  self-attention in INT8: about 40% less time per block at 1080p and 30% at 4K, and about
-  3 GiB less GPU memory at 1080p. The output changes slightly (39–46 dB PSNR against the
-  default on three clips; against the ground truth, PSNR fell by at most 0.05 dB). They
-  turn compilation off, so the first block also starts sooner.
-- `--compile-blocks` and `--compile-decoder` (or `--no-...`) turn `torch.compile` on or off.
-  By default it is used where it makes the whole run shorter: it starts about 35 seconds
-  later and then runs 10–15% faster, which pays from about 3,300 frames at 1080p and 470 at
-  4K. Without it, the output is the same on every run; compiled runs differ slightly from
-  each other.
+- `--dit-linear int8`, `--dit-attention int8`, `--lq-proj int8` and `--decoder-precision int8`
+  compute the transformer's linear layers, its attention, the projection of the input frames
+  and FlashDecoder in INT8. They are independent. All four together take about 70%
+  less time per block than the default (0.30 instead of 0.97 seconds for 8 frames at 1080p,
+  1.16 instead of 3.8 at 4K), and about 5 GiB less GPU memory at 1080p. The output changes
+  slightly: 39–45 dB PSNR against the default on seven clips, while the PSNR against the
+  ground truth stayed within 0.01 dB below to 0.2 dB above the default's.
+- `--compile-blocks` and `--compile-decoder` turn on `torch.compile`, which is off by default.
+  It starts about 28 seconds later (minutes on the first run at an output size) and then runs
+  2–3% faster, which pays from about 10,000 frames at 1080p and 2,000 at 4K. Compiled runs
+  differ slightly from each other; without it, the output is the same on every run.
+  `--compile-blocks` does not go with `--dit-linear int8` or `--dit-attention int8`, nor
+  `--compile-decoder` with `--decoder-precision int8`.
 - `--dit-offload-blocks` and `--dit-offload-kv` keep part of the transformer in CPU memory
   without changing the output. The default, `auto`, chooses from the free GPU memory.
 

@@ -1,6 +1,7 @@
 # Modified in this fork (2026-12-21): the LR condition may be an LQBlock, normalized on
 # the GPU one latent's frames at a time, and the compiled step has two input shapes
-# instead of four, so that it compiles twice.
+# instead of four, so that it compiles twice. 2026-12-24: INT8, and linear layers' weights
+# converted to BF16 once instead of in every call.
 """Optional LR-conditioned FlashDecoder with explicit per-video streaming state."""
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from ..models.flashdecoder.flashdecoder_wan22 import FlashDecoder, FlashDecoderS
 from ..video import LQBlock
 
 
-def load_flashdecoder(vae_config, checkpoint_path, *, device="cuda:0"):
+def load_flashdecoder(vae_config, checkpoint_path, *, device="cuda:0", int8=False):
     """Load the main-model-only safetensors and its adjacent inference config."""
     if checkpoint_path is None:
         raise ValueError("FlashDecoder requires a flashdecoder.safetensors file.")
@@ -35,8 +36,8 @@ def load_flashdecoder(vae_config, checkpoint_path, *, device="cuda:0"):
         raise ValueError(
             "Expected the released streaming FlashDecoder-S configuration."
         )
-    # CPU construction preserves nonpersistent RoPE buffers. Retain FP32 master
-    # parameters; the session applies BF16 autocast, not a permanent weight cast.
+    # CPU construction preserves nonpersistent RoPE buffers. The parameters load in
+    # FP32, and the norms keep it; the session applies BF16 autocast.
     model = FlashDecoder.from_variant(**config)
     weights = load_file(path)
     if any(t.dtype != torch.float32 for t in weights.values()):
@@ -44,6 +45,14 @@ def load_flashdecoder(vae_config, checkpoint_path, *, device="cuda:0"):
     model.load_state_dict(weights, strict=True, assign=True)
     del weights
     model = model.to(device=device).eval().requires_grad_(False)
+    if int8:
+        model.use_int8()
+    if torch.device(device).type == "cuda":
+        # Autocast would convert these weights in every call, to the same values. The
+        # norms compute in FP32 with theirs.
+        for module in model.modules():
+            if isinstance(module, torch.nn.Linear):
+                module.to(torch.bfloat16)
     model.decoder_type = "flashdecoder"
     model.vae_config = dict(vae_config)
     model.decoder_source = {

@@ -20,6 +20,7 @@ import math
 import os
 from collections import deque
 from dataclasses import dataclass
+from functools import lru_cache
 
 import torch
 
@@ -131,10 +132,13 @@ class BlockStreamer:
     def _load_cache(self, cache, slot):
         if self.kv_slots is None:
             tokens = max(c.key.shape[1] for c in self.caches.values() if c.capacity)
-            shape = (cache.key.shape[0], tokens, *cache.key.shape[2:])
             self.kv_slots = [
                 [
-                    torch.empty(shape, dtype=source.dtype, device=self.device)
+                    torch.empty(
+                        (source.shape[0], tokens, *source.shape[2:]),
+                        dtype=source.dtype,
+                        device=self.device,
+                    )
                     for source in (cache.key, cache.value)
                 ]
                 for _ in range(2)
@@ -188,7 +192,11 @@ class BlockStreamer:
 # (2,040) and 8.2 at 4K (8,160), the KV caches' GPU slots included.
 STREAMED_BASE = 2.1 * GIB
 STREAMED_PER_TOKEN = 7.4e-4 * GIB
-KV_BYTES_PER_TOKEN = 2 * 3072 * 2  # BF16 keys, BF16 or FP16 values
+# With the DiT, the LQ projection and the decoder in INT8: 1.33, 1.87 and 4.85 GiB.
+STREAMED_BASE_INT8 = 0.9 * GIB
+STREAMED_PER_TOKEN_INT8 = 4.9e-4 * GIB
+KV_BYTES_PER_TOKEN = 2 * 3072 * 2  # BF16 keys and values
+KV_BYTES_PER_TOKEN_INT8 = 3072 * 3 + 24 * 4  # INT8 keys with a scale per head, FP16 values
 # Kept free besides the estimate: what the allocator reserves without using, compiled
 # kernels, other programs growing a little. Generous, because streaming more blocks
 # costs no measurable time, and Windows pages GPU memory out when it runs short.
@@ -203,13 +211,43 @@ def nvenc_bytes(height, width):
     return int((0.25 + 0.25 * height * width / 1e6) * GIB)
 
 
+@lru_cache(maxsize=None)
+def _nvml(index):
+    """The driver's management library and its handle of a CUDA device, or None."""
+    try:
+        name = "nvml.dll" if os.name == "nt" else "libnvidia-ml.so.1"
+        library, handle = ctypes.CDLL(name), ctypes.c_void_p()
+        uuid = str(torch.cuda.get_device_properties(index).uuid)
+        uuid = uuid if uuid.startswith("GPU-") else f"GPU-{uuid}"
+        if library.nvmlInit_v2() or library.nvmlDeviceGetHandleByUUID(
+            uuid.encode(), ctypes.byref(handle)
+        ):
+            return None
+        return library, handle
+    except (AttributeError, OSError):
+        return None
+
+
+def free_gpu_memory(device):
+    """GPU memory that no program uses, in bytes. On Windows CUDA's own number leaves out
+    what other programs use: it is what this one may have by paging theirs out."""
+    free = torch.cuda.mem_get_info(device)[0]
+    nvml = _nvml(torch.device(device).index or 0)
+    if nvml is not None:
+        library, handle = nvml
+        memory = (ctypes.c_ulonglong * 3)()  # total, free, used
+        if not library.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(memory)):
+            free = min(free, memory[1])
+    return free
+
+
 def trim_cached_memory(device, always=False):
     """Give back GPU memory that PyTorch only caches when little is left free.
 
     Windows lets GPU memory be overcommitted and pages it between programs. With the
     GPU full, a 4K run stood still as soon as another program used the GPU at all.
     """
-    if always or torch.cuda.mem_get_info(device)[0] < LOW_MEMORY:
+    if always or free_gpu_memory(device) < LOW_MEMORY:
         torch.cuda.empty_cache()
 
 
@@ -300,22 +338,36 @@ class OffloadPlan:
 
 
 def plan_offload(
-    *, height, width, block_bytes, actions, free, reserve=0, blocks=None, kv=None
+    *,
+    height,
+    width,
+    block_bytes,
+    actions,
+    free,
+    limit=None,
+    reserve=0,
+    blocks=None,
+    kv=None,
+    int8=False,
+    int8_attention=False,
 ):
     """The least streaming that fits comfortably, or else as much as possible.
 
     ``height`` and ``width`` are the padded output's; ``actions`` the KV router's
     action per block; ``reserve`` GPU memory something else will take (NVENC).
-    ``blocks`` / ``kv`` fix a choice. MemoryError if even full streaming cannot fit.
+    ``free`` is what other programs leave, ``limit`` (default: the same) what this one can
+    get at most. ``blocks`` / ``kv`` fix a choice. ``int8``: the DiT, the LQ projection and
+    the decoder all run in INT8. MemoryError if even full streaming cannot fit.
     """
     total = len(actions)
     tokens = (height // 32) * (width // 32)
-    plane = tokens * KV_BYTES_PER_TOKEN
+    plane = tokens * (KV_BYTES_PER_TOKEN_INT8 if int8_attention else KV_BYTES_PER_TOKEN)
     capacities = [ACTIONS[a][0] + 2 * ACTIONS[a][1] for a in actions]
-    working = STREAMED_PER_TOKEN * tokens
+    base = STREAMED_BASE_INT8 if int8 else STREAMED_BASE
+    working = (STREAMED_PER_TOKEN_INT8 if int8 else STREAMED_PER_TOKEN) * tokens
 
     def plan(count, stream_kv):
-        peak = STREAMED_BASE + working + (total - count) * block_bytes
+        peak = base + working + (total - count) * block_bytes
         if not count:
             peak -= 2 * block_bytes  # no slots
         if not stream_kv:
@@ -338,9 +390,10 @@ def plan_offload(
         if choice.peak <= budget:
             return choice
     choice = choices[-1]
-    if blocks is None and choice.peak > free:
+    limit = free if limit is None else limit
+    if blocks is None and choice.peak > limit:
         raise MemoryError(
             f"A {width}x{height} output needs about {choice.peak / GIB:.1f} GiB of GPU "
-            f"memory even with the DiT in CPU memory; {free / GIB:.1f} GiB is free."
+            f"memory even with the DiT in CPU memory; {limit / GIB:.1f} GiB is free."
         )
     return choice
