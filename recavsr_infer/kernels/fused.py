@@ -1,7 +1,7 @@
 # Added in this fork (2026-12-21). Licensed under the Apache License, Version 2.0,
 # like the rest of ReCaVSR (see LICENSE). Adapted from the RelayVSR fork's
 # refvsr_inference/models/wan/_rope_triton.py and _modulation_triton.py (Apache
-# License 2.0).
+# License 2.0). 2027-01-01: modulation in BF16, too.
 """One-pass versions of the models' elementwise arithmetic for eager inference.
 
 The eager code computes in FP32 and writes every step to memory: a rotary embedding
@@ -137,7 +137,7 @@ def _run(x, factor, add, dtype, gated):
 
 
 def _shared(x, *modulation):
-    """Eager CUDA inference on contiguous [B,T,D] with FP32 [B,1,D] modulation."""
+    """Eager CUDA inference on contiguous [B,T,D] with [B,1,D] modulation."""
     return (
         not torch.compiler.is_compiling()
         and not torch.is_grad_enabled()
@@ -145,7 +145,7 @@ def _shared(x, *modulation):
         and x.ndim == 3
         and x.is_contiguous()
         and all(
-            m.shape == (x.shape[0], 1, x.shape[2]) and m.dtype == torch.float32
+            m.shape == (x.shape[0], 1, x.shape[2]) and m.is_floating_point()
             for m in modulation
         )
     )
@@ -154,7 +154,8 @@ def _shared(x, *modulation):
 def modulate(normed, scale, shift, dtype):
     """(normed * (1 + scale) + shift).to(dtype), normed in FP32."""
     if normed.dtype == torch.float32 and _shared(normed, scale, shift):
-        return _run(normed, (1 + scale).contiguous(), shift.contiguous(), dtype, False)
+        factor, add = ((1 + scale).float(), shift.float())  # exact, as the operators do it
+        return _run(normed, factor.contiguous(), add.contiguous(), dtype, False)
     return (normed * (1 + scale) + shift).to(dtype)
 
 
@@ -165,5 +166,5 @@ def add_gated(hidden, output, gate):
         and output.is_contiguous()
         and _shared(hidden, gate)
     ):
-        return _run(output, gate.contiguous(), hidden, hidden.dtype, True)
+        return _run(output, gate.float().contiguous(), hidden, hidden.dtype, True)
     return (hidden.float() + output.float() * gate).to(hidden.dtype)

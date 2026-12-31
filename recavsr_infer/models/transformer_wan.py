@@ -1,4 +1,7 @@
 # Modified for ReCaVSR: streaming VSR conditioning and loading-only inference.
+# Modified in this fork (2027-01-01): imports less, because that took 3 seconds. The layers
+# from diffusers are in _diffusers.py, its mixins are gone, flex_attention is imported where
+# it is used, and the RoPE tables are not computed on the meta device.
 # Copyright 2025 The Wan Team and The HuggingFace Team. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,45 +16,34 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
+import logging
 import math
 import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from diffusers.configuration_utils import ConfigMixin, register_to_config
-from diffusers.loaders import FromOriginalModelMixin
-from diffusers.models._modeling_parallel import (
-    ContextParallelInput,
-    ContextParallelOutput,
-)
-from diffusers.models.attention import (
-    AttentionMixin,
-    AttentionModuleMixin,
+
+from ._diffusers import (
+    ConfigMixin,
     FeedForward,
-)
-from diffusers.models.cache_utils import CacheMixin
-from diffusers.models.embeddings import (
+    FP32LayerNorm,
     PixArtAlphaTextProjection,
     TimestepEmbedding,
     Timesteps,
     get_1d_rotary_pos_embed,
-)
-from diffusers.models.modeling_utils import ModelMixin
-from diffusers.models.normalization import FP32LayerNorm
-from diffusers.utils import logging
-from diffusers.utils.torch_utils import maybe_allow_in_graph
-from torch.nn.attention.flex_attention import (
-    BlockMask,
-    create_block_mask,
-)
-from torch.nn.attention.flex_attention import (
-    flex_attention as _flex_attention,
+    register_to_config,
 )
 
-logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
+if TYPE_CHECKING:
+    from torch.nn.attention.flex_attention import BlockMask
+
+logger = logging.getLogger(__name__)
 
 
 _compiled_flex_attention = None
@@ -420,7 +412,9 @@ def _run_flex_attention(
             warnings.filterwarnings(
                 "ignore", message="flex_attention called without torch.compile"
             )
-            hidden_states = _flex_attention(
+            from torch.nn.attention.flex_attention import flex_attention
+
+            hidden_states = flex_attention(
                 query=query, key=key, value=value, block_mask=block_mask
             )
 
@@ -434,15 +428,19 @@ def _get_cuda_flex_attention():
     # compiled function here would introduce a nested compile boundary. Keep the
     # standalone compiled function as the eager-model fallback.
     if torch.compiler.is_compiling():
-        return _flex_attention
+        from torch.nn.attention.flex_attention import flex_attention
+
+        return flex_attention
     return _get_compiled_flex_attention()
 
 
 def _get_compiled_flex_attention():
     global _compiled_flex_attention
     if _compiled_flex_attention is None:
+        from torch.nn.attention.flex_attention import flex_attention
+
         _compiled_flex_attention = torch.compile(
-            _flex_attention,
+            flex_attention,
             dynamic=False,
             mode="max-autotune-no-cudagraphs",
         )
@@ -512,9 +510,8 @@ def _validate_attention_config(
         )
 
 
-class WanAttention(torch.nn.Module, AttentionModuleMixin):
-    _default_processor_cls = WanAttnProcessor
-    _available_processors = [WanAttnProcessor]
+class WanAttention(torch.nn.Module):
+    fused_projections = False
 
     def __init__(
         self,
@@ -559,7 +556,7 @@ class WanAttention(torch.nn.Module, AttentionModuleMixin):
         else:
             self.is_cross_attention = cross_attention_dim_head is not None
 
-        self.set_processor(processor)
+        self.processor = processor
 
     def fuse_projections(self):
         if getattr(self, "fused_projections", False):
@@ -655,17 +652,13 @@ class WanTimeTextImageEmbedding(nn.Module):
     ):
         super().__init__()
 
-        self.timesteps_proj = Timesteps(
-            num_channels=time_freq_dim, flip_sin_to_cos=True, downscale_freq_shift=0
-        )
+        self.timesteps_proj = Timesteps(num_channels=time_freq_dim)
         self.time_embedder = TimestepEmbedding(
             in_channels=time_freq_dim, time_embed_dim=dim
         )
         self.act_fn = nn.SiLU()
         self.time_proj = nn.Linear(dim, time_proj_dim)
-        self.text_embedder = PixArtAlphaTextProjection(
-            text_embed_dim, dim, act_fn="gelu_tanh"
-        )
+        self.text_embedder = PixArtAlphaTextProjection(text_embed_dim, dim)
 
     def forward(
         self,
@@ -718,12 +711,7 @@ class WanRotaryPosEmbed(nn.Module):
 
         for dim in [t_dim, h_dim, w_dim]:
             freq_cos, freq_sin = get_1d_rotary_pos_embed(
-                dim,
-                max_seq_len,
-                theta,
-                use_real=True,
-                repeat_interleave_real=True,
-                freqs_dtype=freqs_dtype,
+                dim, max_seq_len, theta, freqs_dtype
             )
             freqs_cos.append(freq_cos)
             freqs_sin.append(freq_sin)
@@ -776,7 +764,6 @@ class WanRotaryPosEmbed(nn.Module):
         return freqs_cos, freqs_sin
 
 
-@maybe_allow_in_graph
 class WanTransformerBlock(nn.Module):
     def __init__(
         self,
@@ -816,7 +803,7 @@ class WanTransformerBlock(nn.Module):
         )
 
         # 3. Feed-forward
-        self.ffn = FeedForward(dim, inner_dim=ffn_dim, activation_fn="gelu-approximate")
+        self.ffn = FeedForward(dim, ffn_dim)
         self.norm3 = FP32LayerNorm(dim, eps, elementwise_affine=False)
 
         self.scale_shift_table = nn.Parameter(torch.randn(1, 6, dim) / dim**0.5)
@@ -896,13 +883,7 @@ class WanTransformerBlock(nn.Module):
         return hidden_states
 
 
-class WanTransformer3DModel(
-    ModelMixin,
-    ConfigMixin,
-    FromOriginalModelMixin,
-    CacheMixin,
-    AttentionMixin,
-):
+class WanTransformer3DModel(nn.Module, ConfigMixin):
     r"""
     A Transformer model for video-like data used in the Wan model.
 
@@ -936,41 +917,6 @@ class WanTransformer3DModel(
         add_img_emb (`bool`, defaults to `False`):
             Whether to use img_emb.
     """
-
-    _supports_gradient_checkpointing = True
-    _skip_layerwise_casting_patterns = ["patch_embedding", "condition_embedder", "norm"]
-    _no_split_modules = ["WanTransformerBlock"]
-    _keep_in_fp32_modules = [
-        "time_embedder",
-        "scale_shift_table",
-        "norm1",
-        "norm2",
-        "norm3",
-    ]
-    _keys_to_ignore_on_load_unexpected = ["norm_added_q"]
-    _repeated_blocks = ["WanTransformerBlock"]
-    _cp_plan = {
-        "rope": {
-            0: ContextParallelInput(split_dim=1, expected_dims=4, split_output=True),
-            1: ContextParallelInput(split_dim=1, expected_dims=4, split_output=True),
-        },
-        "blocks.0": {
-            "hidden_states": ContextParallelInput(
-                split_dim=1, expected_dims=3, split_output=False
-            ),
-        },
-        # Reference: https://github.com/huggingface/diffusers/pull/12909
-        # We need to disable the splitting of encoder_hidden_states because the image_encoder
-        # (Wan 2.1 I2V) consistently generates 257 tokens for image_embed. This causes the shape
-        # of encoder_hidden_states—whose token count is always 769 (512 + 257) after concatenation
-        # —to be indivisible by the number of devices in the CP.
-        "proj_out": ContextParallelOutput(gather_dim=1, expected_dims=3),
-        "": {
-            "timestep": ContextParallelInput(
-                split_dim=1, expected_dims=2, split_output=False
-            ),
-        },
-    }
 
     @register_to_config
     def __init__(
@@ -1016,7 +962,8 @@ class WanTransformer3DModel(
         out_channels = out_channels or in_channels
 
         # 1. Patch & position embedding
-        self.rope = WanRotaryPosEmbed(attention_head_dim, patch_size, rope_max_seq_len)
+        with torch.device("cpu"):  # they are not in the checkpoint
+            self.rope = WanRotaryPosEmbed(attention_head_dim, patch_size, rope_max_seq_len)
         self.patch_embedding = nn.Conv3d(
             in_channels, inner_dim, kernel_size=patch_size, stride=patch_size
         )
@@ -1070,7 +1017,6 @@ class WanTransformer3DModel(
             torch.randn(1, 2, inner_dim) / inner_dim**0.5
         )
 
-        self.gradient_checkpointing = False
         self._block_causal_mask_cache: dict[tuple, BlockMask] = {}
 
     def _get_block_causal_attention_masks(
@@ -1348,6 +1294,8 @@ class WanTransformer3DModel(
             return (
                 is_block_causal & (in_window | in_sink | same_padding_token)
             ) | same_padding_token
+
+        from torch.nn.attention.flex_attention import create_block_mask
 
         return create_block_mask(
             block_causal_mask,
@@ -1716,10 +1664,7 @@ class WanTransformer3DModel(
                 False,
                 post_patch_num_frames if streaming_state is not None else None,
             )
-            if torch.is_grad_enabled() and self.gradient_checkpointing:
-                block_output = self._gradient_checkpointing_func(block, *block_args)
-            else:
-                block_output = block(*block_args)
+            block_output = block(*block_args)
             if self_attn_cache is not None:
                 hidden_states, key, value = block_output
                 # Commit once per logical forward, outside AC/compile/FSDP block.

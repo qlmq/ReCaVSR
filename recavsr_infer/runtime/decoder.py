@@ -1,5 +1,6 @@
 # Modified in this fork (2026-12-21): dropped a torch.compile option that torch 2.16 removed.
-# 2026-12-24: load_decoder can load FlashDecoder in INT8.
+# 2026-12-24: load_decoder can load FlashDecoder in INT8. 2027-01-01: ``finished``, and the
+# Wan decoder is imported only where it is used.
 """Per-video causal Wan decoder; completed RGB chunks need not remain on GPU."""
 
 from __future__ import annotations
@@ -10,8 +11,6 @@ from pathlib import Path
 import torch
 from safetensors.torch import load_file
 from torch import nn
-
-from ..models.autoencoder_kl_wan import AutoencoderKLWan, unpatchify
 
 
 def load_decoder(
@@ -37,6 +36,8 @@ def load_decoder(
         from .flashdecoder import load_flashdecoder
 
         return load_flashdecoder(config, checkpoint_path, device=device, int8=int8)
+    from ..models.autoencoder_kl_wan import AutoencoderKLWan  # imports diffusers: slow
+
     with torch.device("meta"):
         model = AutoencoderKLWan.from_config(config)
     model.load_state_dict(load_file(root / "vae.safetensors"), strict=True, assign=True)
@@ -56,12 +57,18 @@ def load_decoder(
     return model
 
 
-def create_decoder_session(model, *, compile_decoder=False, compile_mode="default"):
+def create_decoder_session(
+    model, *, compile_decoder=False, compile_mode="default", finished=None
+):
+    """``finished``: see FlashDecoderSession."""
     if getattr(model, "decoder_type", "wan") == "flashdecoder":
         from .flashdecoder import FlashDecoderSession
 
         return FlashDecoderSession(
-            model, compile_decoder=compile_decoder, compile_mode=compile_mode
+            model,
+            compile_decoder=compile_decoder,
+            compile_mode=compile_mode,
+            finished=finished,
         )
     return DecoderSession(
         model, compile_decoder=compile_decoder, compile_mode=compile_mode
@@ -99,6 +106,8 @@ class DecoderSession:
     @torch.inference_mode()
     def step(self, latents):
         """Yield [1,3,1/4,H,W] tensors; history persists across DiT blocks."""
+        from ..models.autoencoder_kl_wan import unpatchify
+
         # The first latent emits one RGB frame; subsequent latents emit four.
         for i in range(latents.shape[2]):
             raw = latents[:, :, i : i + 1].to(self.mean.dtype) * self.std + self.mean

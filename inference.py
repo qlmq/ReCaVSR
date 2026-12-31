@@ -6,7 +6,8 @@
 # 2026-12-22: PyTorch and the models are imported after the arguments are checked and the
 # cancel watch has started; the writer and the progress lines are in their own modules, the
 # same as RelayVSR's. 2026-12-24: INT8 for the LQ projection and FlashDecoder (--lq-proj,
-# --decoder-precision); torch.compile is off by default.
+# --decoder-precision); torch.compile is off by default. 2027-01-01: in INT8, the decoder's
+# output is finished frames; loading and ending take less time.
 """Offline, single-GPU, streaming ReCaVSR inference."""
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 
 # ruff: noqa: E402
-# Only what checking the arguments needs. PyTorch and the models take about 6 s to
+# Only what checking the arguments needs. PyTorch and the models take about 3 s to
 # import: main imports them after the cancel watch has started, so that --help, a
 # wrong argument and a cancel right after the start are quick.
 from recavsr_infer.color import RGB48_WHITE, probe_colors
@@ -272,15 +273,23 @@ class StepTimer:
             self.decode_ms += middle.elapsed_time(end)
 
 
-def output_frames(decoded, items, lq, offset, args, encoder):
-    """Decoded [1,3,T,H,W] frames, cropped, which start at frame ``offset`` of the
-    block -> integer RGB [H,W,3] tensors."""
+def output_frames(decoded, size, items, lq, offset, args, encoder):
+    """Decoded frames [1,3,T,H,W], which start at frame ``offset`` of the block and may
+    reach beyond the output ``size`` and its last ``items`` -> integer RGB [H,W,3]
+    tensors. Or [T,H,W,3], which are that already."""
     import numpy as np
     import torch
 
     from recavsr_infer.color_fix import adain_color_fix, wavelet_color_fix
     from recavsr_infer.video import quantize_rgb
 
+    if not decoded.is_floating_point():
+        yield from decoded[: len(items)]
+        return
+    decoded = decoded[:, :, : len(items), : size[0], : size[1]]
+    items = items[: decoded.shape[2]]
+    if not items:
+        return
     white, dtype = (
         (RGB48_WHITE, torch.uint16) if encoder.high_bit_depth else (255, torch.uint8)
     )
@@ -361,7 +370,6 @@ def write_report(path: Path, report: dict[str, Any]) -> None:
 
 def main(args) -> None:
     import torch
-    from safetensors.torch import load_file
 
     from recavsr_infer.media import FrameCount, prefetch, probe_input, read_frames
     from recavsr_infer.runtime.decoder import create_decoder_session, load_decoder
@@ -430,15 +438,15 @@ def main(args) -> None:
     try:
         with torch.inference_mode(), torch.cuda.device(device):
             streamed = spread(plan.blocks, 30)
+            streamer = BlockStreamer(streamed, device) if streamed else None
             model = load_model(
                 args.model_dir,
                 device=device,
-                cpu_blocks=streamed,
+                streamer=streamer,
                 int8_linear=args.dit_linear == "int8",
+                int8_attention=args.dit_attention == "int8",
                 int8_lq_proj=args.lq_proj == "int8",
-            )
-            streamer = (
-                BlockStreamer(model.blocks, streamed, device) if streamed else None
+                lq_scale=(height / info.height, width / info.width),
             )
             vae = load_decoder(
                 args.model_dir,
@@ -448,10 +456,8 @@ def main(args) -> None:
                 checkpoint_path=args.decoder_checkpoint,
                 int8=args.decoder_precision == "int8",
             )
-            prompt = load_file(args.model_dir / "prompt.safetensors")["positive"]
             transformer = TransformerSession(
                 model,
-                prompt,
                 height + (-height) % SPATIAL_TOKEN_STRIDE,
                 width + (-width) % SPATIAL_TOKEN_STRIDE,
                 seed=args.seed,
@@ -462,7 +468,12 @@ def main(args) -> None:
                 stream_kv=plan.kv,
                 int8_attention=args.dit_attention == "int8",
             )
-            decoder = create_decoder_session(vae, compile_decoder=args.compile_decoder)
+            finished = height, width, encoder.high_bit_depth
+            decoder = create_decoder_session(
+                vae,
+                compile_decoder=args.compile_decoder,
+                finished=finished if args.color_fix == "none" else None,
+            )
             timer = StepTimer()
             torch.cuda.reset_peak_memory_stats(device)
             torch.cuda.synchronize(device)
@@ -474,7 +485,12 @@ def main(args) -> None:
                 emit_progress(emit, "temporary", path=str(writer.temporary))
                 block_time = start_time
                 for index, (items, length) in enumerate(assemble_blocks(frames)):
-                    lq = LQBlock([frame for frame, _ in items], length, device=device)
+                    lq = LQBlock(
+                        [frame for frame, _ in items],
+                        length,
+                        device=device,
+                        stem=getattr(decoder, "stem", None),
+                    )
                     dit_start, dit_end, decode_end = [
                         torch.cuda.Event(enable_timing=True) for _ in range(3)
                     ]
@@ -487,18 +503,12 @@ def main(args) -> None:
                     trim_cached_memory(device, always=index == 0)
                     offset = 0
                     for decoded in decode_block(decoder, latent, lq):
-                        take = min(len(items) - offset, decoded.shape[2])
-                        if take:
-                            for rgb in output_frames(
-                                decoded[:, :, :take, :height, :width],
-                                items[offset : offset + take],
-                                lq,
-                                offset,
-                                args,
-                                encoder,
-                            ):
-                                writer.write(rgb)
-                        offset += take
+                        size, rest, first = (height, width), items[offset:], offset
+                        for rgb in output_frames(
+                            decoded, size, rest, lq, first, args, encoder
+                        ):
+                            writer.write(rgb)
+                            offset += 1
                     del decoded, latent, lq
                     decode_end.record()
                     trim_cached_memory(device, always=index == 0)
@@ -602,3 +612,5 @@ def main(args) -> None:
 if __name__ == "__main__":
     arguments = parse_args()
     run(main, arguments, arguments.progress_json)
+    sys.stdout.flush()
+    os._exit(0)  # done: the interpreter's cleanup would take another 0.3 s

@@ -3,7 +3,7 @@
 # fork's refvsr_inference/runtime/offload.py (Apache License 2.0).
 """Stream transformer blocks' weights from page-locked CPU memory.
 
-The 30 blocks hold 8.8 GiB of BF16 weights (half of that in INT8). Where they do not all fit beside
+The 30 blocks hold 8.1 GiB of BF16 weights (half of that in INT8). Where they do not all fit beside
 the KV caches and the working memory, some of them stay in CPU memory: each is
 copied to one of two GPU slots before it runs, on a separate CUDA stream while
 the blocks before it compute. The same weights run, so the output is the same.
@@ -70,39 +70,21 @@ class PinnedArena:
 
 
 class BlockStreamer:
-    """Holds the weights of ``blocks[i]`` for ``i in streamed`` in page-locked
-    CPU memory. Call ``enter(i)`` before and ``leave(i)`` after every block that
-    ``in`` this object, always in the same cyclic order.
+    """Holds the weights of the ``streamed`` blocks (indices) in page-locked CPU
+    memory. ``add`` each of them once; then call ``enter(i)`` before and
+    ``leave(i)`` after every block that ``in`` this object, always in the same
+    cyclic order.
 
-    The blocks' tensors must be on the CPU in their final dtypes. Each block is
-    packed into one page-locked buffer, so a load is a single copy; while it is
-    not loaded, its tensors point at that buffer.
+    Each block is packed into one page-locked buffer, so a load is a single
+    copy; while it is not loaded, its tensors point at that buffer.
     """
 
-    def __init__(self, blocks, streamed, device):
+    def __init__(self, streamed, device):
         self.device = torch.device(device)
         self.order = sorted(streamed)
         self.arena = PinnedArena()
         self.layouts, self.host = {}, {}
-        for index in self.order:
-            tensors = [*blocks[index].parameters(), *blocks[index].buffers()]
-            if any(t.device.type != "cpu" for t in tensors):
-                raise ValueError("Streamed blocks must start on the CPU.")
-            layout, offset = [], 0
-            for tensor in tensors:
-                size = tensor.numel() * tensor.element_size()
-                layout.append((tensor, offset, size, tensor.dtype, tensor.shape))
-                offset += -(-size // _ALIGN) * _ALIGN
-            flat = self.arena.allocate(offset)
-            for tensor, start, size, _, _ in layout:
-                source = tensor.data.contiguous().reshape(-1).view(torch.uint8)
-                flat[start : start + size].copy_(source)
-            self.layouts[index], self.host[index] = layout, flat
-            self._point(index, flat)
-        size = max(flat.numel() for flat in self.host.values())
-        self.slots = [
-            torch.empty(size, dtype=torch.uint8, device=self.device) for _ in range(2)
-        ]
+        self.slots = None  # on the GPU, once every block is here
         self.copy_stream = torch.cuda.Stream(self.device)
         self.slot_free = [torch.cuda.Event() for _ in range(2)]
         for event in self.slot_free:
@@ -114,7 +96,26 @@ class BlockStreamer:
         self.kv_slots = None  # two GPU (K, V) pairs, from the second step on
 
     def __contains__(self, index):
-        return index in self.host
+        return index in self.order
+
+    def add(self, index, block):
+        """Take over the tensors of a block, which have their final dtypes."""
+        layout, offset = [], 0
+        for tensor in (*block.parameters(), *block.buffers()):
+            size = tensor.numel() * tensor.element_size()
+            layout.append((tensor, offset, size, tensor.dtype, tensor.shape))
+            offset += -(-size // _ALIGN) * _ALIGN
+        flat = self.arena.allocate(offset)
+        for tensor, start, size, _, _ in layout:
+            source = tensor.data.contiguous().reshape(-1).view(torch.uint8)
+            flat[start : start + size].copy_(source)
+        self.layouts[index], self.host[index] = layout, flat
+        self._point(index, flat)
+        if len(self.host) == len(self.order):
+            size = max(flat.numel() for flat in self.host.values())
+            self.slots = [
+                torch.empty(size, dtype=torch.uint8, device=self.device) for _ in range(2)
+            ]
 
     def stream_caches(self, caches):
         """Keep the blocks' FixedKVCache storage in CPU memory too. All blocks
@@ -188,22 +189,23 @@ class BlockStreamer:
 
 
 # PyTorch allocations with all 30 blocks and their KV caches streamed, measured with
-# the default decoder: 2.8 GiB at 720p (920 tokens per latent frame), 3.6 at 1080p
-# (2,040) and 8.2 at 4K (8,160), the KV caches' GPU slots included.
-STREAMED_BASE = 2.1 * GIB
-STREAMED_PER_TOKEN = 7.4e-4 * GIB
-# With the DiT, the LQ projection and the decoder in INT8: 1.33, 1.87 and 4.85 GiB.
-STREAMED_BASE_INT8 = 0.9 * GIB
-STREAMED_PER_TOKEN_INT8 = 4.9e-4 * GIB
+# the default decoder: 2.5 GiB at 720p (920 tokens per latent frame), 3.3 at 1080p
+# (2,040) and 8.7 at 4K (8,160), the KV caches' GPU slots included.
+STREAMED_BASE = 1.8 * GIB
+STREAMED_PER_TOKEN = 8.5e-4 * GIB
+# With the DiT, the LQ projection and the decoder in INT8: 1.15, 1.64 and 4.31 GiB.
+STREAMED_BASE_INT8 = 0.75 * GIB
+STREAMED_PER_TOKEN_INT8 = 4.4e-4 * GIB
 KV_BYTES_PER_TOKEN = 2 * 3072 * 2  # BF16 keys and values
-KV_BYTES_PER_TOKEN_INT8 = 3072 * 3 + 24 * 4  # INT8 keys with a scale per head, FP16 values
-# Kept free besides the estimate: what the allocator reserves without using, compiled
-# kernels, other programs growing a little. Generous, because streaming more blocks
-# costs no measurable time, and Windows pages GPU memory out when it runs short.
-MARGIN = 1.5 * GIB
-MARGIN_OF_WORKING = 0.5
+KV_BYTES_PER_TOKEN_INT8 = 2 * 3072 + 24  # INT8, with four floats per 16 tokens and head
 # Less than this free on the GPU: do not keep cached memory from block to block.
 LOW_MEMORY = 1.5 * GIB
+# Kept free besides the estimate: what the allocator reserves without using, compiled
+# kernels, other programs growing a little. Generous, because streaming more blocks
+# costs no measurable time, Windows pages GPU memory out when it runs short, and giving
+# back cached memory (trim_cached_memory) stops the GPU for 20 ms each time.
+MARGIN = LOW_MEMORY + 0.5 * GIB
+MARGIN_OF_WORKING = 0.5
 
 
 def nvenc_bytes(height, width):

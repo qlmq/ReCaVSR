@@ -1,5 +1,6 @@
 # Modified in this fork (2026-12-21): torch 2.16 (CUDA 13.2), triton 3.9, diffusers 0.43.0,
-# triton-windows on Windows, and a lock file that covers Windows as well as Linux.
+# triton-windows on Windows, and a lock file that covers Windows as well as Linux. 2027-01-01:
+# the CUDA C files of recavsr_infer/kernels.
 [build-system]
 requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
@@ -38,6 +39,8 @@ explicit = true
 
 [tool.setuptools.packages.find]
 include = ["recavsr_infer*"]
+[tool.setuptools.package-data]
+"recavsr_infer.kernels" = ["*.cu"]
 
 [tool.ruff]
 target-version = "py311"

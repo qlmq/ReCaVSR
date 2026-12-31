@@ -2,7 +2,8 @@
 # like the rest of ReCaVSR (see LICENSE). Adapted from the RelayVSR fork's
 # refvsr_inference/models/wan/_int8_linear.py (Apache License 2.0). 2026-12-24: RMSNorm and
 # SiLU before the quantization, a gated residual, SiLU and SwiGLU inside the product, and
-# scales per group of columns (Chunked), also from RelayVSR.
+# scales per group of columns (Chunked), also from RelayVSR. 2026-12-31: sums of squares, and
+# Chunked output of any layer.
 """INT8 linear layers (``--dit-linear int8``, ``--decoder-precision int8``).
 
 Weights are quantized once per output channel and activations per token (row), both
@@ -29,7 +30,7 @@ import triton.language as tl
 _LARGE = (256, 128, 128, 8, 3)
 _SMALL = (128, 128, 64, 4, 4)  # K up to 512
 _SWIGLU = (128, 256, 64, 8, 3)  # 256 gate and up columns -> 128 hidden ones
-_CHUNKED = {128: (128, 64, 128, 4, 3), 64: (128, 128, 64, 4, 3)}  # by columns per scale
+_CHUNKED = {128: (128, 64, 128, 4, 3), 64: (128, 64, 64, 4, 3)}  # by columns per scale
 _GROUP = 8
 
 
@@ -76,14 +77,15 @@ def _matmul(
     a_row_stride, a_chunk_stride, scale_row_stride, scale_chunk_stride,
     HAS_BIAS: tl.constexpr, GELU: tl.constexpr, SILU: tl.constexpr,
     HAS_RESIDUAL: tl.constexpr, GATED: tl.constexpr,
-    CHUNKED: tl.constexpr, SWIGLU: tl.constexpr,
+    CHUNKED: tl.constexpr, SWIGLU: tl.constexpr, SQUARES: tl.constexpr, CHUNK: tl.constexpr,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, GROUP: tl.constexpr,
 ):  # fmt: skip
     """C[M, N] = (A[M, K] @ B[N, K]^T) * a_scale[:, None] * b_scale + bias, then GELU or
     SiLU, * GATE[N], + RESIDUAL[M, N].
     CHUNKED: A has a scale per row and BK columns.
-    SWIGLU: B's rows alternate between gate and up; C is INT8 [M, N / 2] with a scale
-    per row and BN / 2 columns."""
+    SWIGLU: B's rows alternate between gate and up, and C is [M, N / 2].
+    CHUNK: C is INT8 with a scale per row and this many columns, what a program has.
+    SQUARES: C_SCALE gets the sum of the squares per row and BN columns."""
     pid = tl.program_id(0)
     tiles_m = tl.cdiv(M, BM)
     tiles_n = tl.cdiv(N, BN)
@@ -133,11 +135,12 @@ def _matmul(
         HIDDEN: tl.constexpr = BN // 2
         gate, up = tl.split(tl.reshape(y, (BM, HIDDEN, 2)))
         y = gate * tl.sigmoid(gate) * up
+    if CHUNK:
         scale = tl.maximum(tl.max(tl.abs(y), axis=1), 1e-12) / 127.0
         y = y * (1.0 / scale)[:, None]
         y = tl.where(y >= 0, y + 0.5, y - 0.5)  # half away from zero
-        offsets = rows.to(tl.int64)[:, None] * (N // 2) + tile_n * HIDDEN
-        offsets = offsets + tl.arange(0, HIDDEN)[None, :]
+        offsets = (rows.to(tl.int64)[:, None] * tiles_n + tile_n) * CHUNK
+        offsets = offsets + tl.arange(0, CHUNK)[None, :]
         tl.store(C + offsets, y.to(tl.int8), mask=row_valid[:, None])
         tl.store(C_SCALE + rows * tiles_n + tile_n, scale, mask=row_valid)
     else:
@@ -147,6 +150,8 @@ def _matmul(
         if HAS_RESIDUAL:
             y += tl.load(RESIDUAL + offsets, mask=row_valid[:, None], other=0.0).to(tl.float32)
         tl.store(C + offsets, y.to(C.dtype.element_ty), mask=row_valid[:, None])
+        if SQUARES:
+            tl.store(C_SCALE + rows * tiles_n + tile_n, tl.sum(y * y, axis=1), mask=row_valid)
 
 
 class Quantized(NamedTuple):
@@ -178,6 +183,14 @@ class Chunked(NamedTuple):
         heads, tokens, dim = values.shape
         shape = torch.Size((1, tokens, heads * dim))
         return cls(values, scales, shape, dtype, dim, dim, tokens * dim, 1, tokens)
+
+    @classmethod
+    def empty(cls, shape, columns, device, dtype):
+        """For the output of a layer that quantizes it for the next one."""
+        rows, chunks = shape[:-1].numel(), shape[-1] // columns
+        values = torch.empty((rows, shape[-1]), device=device, dtype=torch.int8)
+        scales = torch.empty((rows, chunks), device=device, dtype=torch.float32)
+        return cls(values, scales, shape, dtype, columns, shape[-1], columns, chunks, 1)
 
 
 def dequantize(hidden):
@@ -221,10 +234,10 @@ def quantize(tensor, layer_norm=None, rms_norm=None, silu=False):
 
 
 def _multiply(
-    hidden, weight, weight_scale, bias, output, output_scale=None, *,
-    gelu=False, silu=False, residual=None, gate=None, swiglu=False,
+    hidden, weight, weight_scale, bias, output, *,
+    gelu=False, silu=False, residual=None, gate=None, swiglu=False, squares=None,
 ):  # fmt: skip
-    """Launch _matmul on a Quantized or Chunked input."""
+    """Launch _matmul on a Quantized or Chunked input. ``output``: a tensor or a Chunked."""
     rows = hidden.shape[:-1].numel()
     outputs, depth = weight.shape
     chunked = isinstance(hidden, Chunked)
@@ -238,18 +251,20 @@ def _multiply(
         strides = (depth, 0, 0, 0)
     if not rows:
         return
-    unused = weight_scale
+    unused, chunk = weight_scale, 0
+    if isinstance(output, Chunked):
+        output, squares, chunk = output.values, output.scales, output.columns
     with torch.cuda.device(weight.device):
         _matmul[(triton.cdiv(rows, block_m) * (outputs // block_n),)](
             hidden.values, weight, output, hidden.scales, weight_scale,
-            unused if output_scale is None else output_scale,
+            unused if squares is None else squares,
             unused if bias is None else bias,
             output if residual is None else residual,
             unused if gate is None else gate,
             rows, outputs, depth, *strides,
             HAS_BIAS=bias is not None, GELU=gelu, SILU=silu,
             HAS_RESIDUAL=residual is not None, GATED=gate is not None,
-            CHUNKED=chunked, SWIGLU=swiglu,
+            CHUNKED=chunked, SWIGLU=swiglu, SQUARES=squares is not None and not chunk, CHUNK=chunk,
             BM=block_m, BN=block_n, BK=block_k, GROUP=_GROUP,
             num_warps=warps, num_stages=stages,
         )  # fmt: skip
@@ -258,9 +273,10 @@ def _multiply(
 class Int8Linear(torch.nn.Module):
     """nn.Linear ``layers`` that share an input, computed side by side as one CUDA
     layer with INT8 weights (FP32 scale per output) and INT8 activations; ``gelu``
-    applies GELU (tanh) to the output, ``silu`` SiLU."""
+    applies GELU (tanh) to the output, ``silu`` SiLU, and ``chunked`` quantizes it for the
+    next layer."""
 
-    def __init__(self, *layers, gelu=False, silu=False):
+    def __init__(self, *layers, gelu=False, silu=False, chunked=False):
         super().__init__()
         weight = torch.cat([layer.weight for layer in layers])
         self.out_features, self.in_features = weight.shape
@@ -276,22 +292,28 @@ class Int8Linear(torch.nn.Module):
         self.register_buffer("weight", values)
         self.register_buffer("weight_scale", scales)
         self.register_buffer("bias", bias)
-        self.gelu, self.silu = gelu, silu
+        self.gelu, self.silu, self.columns = gelu, silu, block_n if chunked else 0
 
-    def forward(self, hidden, residual=None, gate=None):
+    def forward(self, hidden, residual=None, gate=None, squares=None, bias=None):
         """[..., N] from a tensor, Quantized or Chunked [..., K]; with ``residual``
-        (contiguous [..., N]), residual + output * gate (contiguous FP32 [N], or 1)."""
+        (contiguous [..., N]), residual + output * gate (contiguous FP32 [N], or 1).
+        ``squares`` (FP32 [rows, N / 128]) gets the sums of the squares of 128 outputs each.
+        ``bias`` (FP32 [N]) takes the place of the layer's."""
         if not isinstance(hidden, (Quantized, Chunked)):
             hidden = quantize(hidden)
-        shape = (*hidden.shape[:-1], self.out_features)
-        output = torch.empty(shape, device=self.weight.device, dtype=hidden.dtype)
+        shape = torch.Size((*hidden.shape[:-1], self.out_features))
+        make = {"device": self.weight.device, "dtype": hidden.dtype}
+        if self.columns:
+            output = Chunked.empty(shape, self.columns, **make)
+        else:
+            output = torch.empty(shape, **make)
         if residual is not None and (
-            residual.numel() != output.numel() or not residual.is_contiguous()
+            residual.numel() != shape.numel() or not residual.is_contiguous()
         ):
             raise ValueError("The residual must be contiguous and match the output.")
         _multiply(
-            hidden, self.weight, self.weight_scale, self.bias, output,
-            gelu=self.gelu, silu=self.silu, residual=residual, gate=gate,
+            hidden, self.weight, self.weight_scale, self.bias if bias is None else bias, output,
+            gelu=self.gelu, silu=self.silu, residual=residual, gate=gate, squares=squares,
         )  # fmt: skip
         return output
 
@@ -315,18 +337,10 @@ class Int8SwiGLU(torch.nn.Module):
 
     def forward(self, hidden):
         """The hidden layer as Chunked, from a Quantized input."""
-        rows, device = hidden.shape[:-1].numel(), self.weight.device
-        chunks = self.hidden_features // self.columns
-        output = torch.empty((rows, self.hidden_features), device=device, dtype=torch.int8)
-        scales = torch.empty((rows, chunks), device=device, dtype=torch.float32)
-        _multiply(
-            hidden, self.weight, self.weight_scale, self.bias, output, scales, swiglu=True
-        )
         shape = torch.Size((*hidden.shape[:-1], self.hidden_features))
-        return Chunked(
-            output, scales, shape, hidden.dtype,
-            self.columns, self.hidden_features, self.columns, chunks, 1,
-        )  # fmt: skip
+        output = Chunked.empty(shape, self.columns, self.weight.device, hidden.dtype)
+        _multiply(hidden, self.weight, self.weight_scale, self.bias, output, swiglu=True)
+        return output
 
 
 # The checkpoint's names, within a block, of the weights quantize_block stores in INT8.
@@ -341,8 +355,7 @@ QUANTIZED_WEIGHTS = frozenset(
 
 @torch.no_grad()
 def quantize_block(block):
-    """Replace a CUDA transformer block's linear layers, except cross-attention's K and
-    V, which run once per video on the prompt."""
+    """Replace a CUDA transformer block's linear layers."""
     own, cross, feed_forward = block.attn1, block.attn2, block.ffn.net
     if own.fused_projections or feed_forward[0].approximate != "tanh":
         raise ValueError("Unexpected transformer block layout for INT8 linear layers.")

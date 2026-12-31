@@ -1,6 +1,7 @@
 # Modified in this fork (2026-12-21): the storage can be in page-locked CPU memory, copied
 # to the GPU by BlockStreamer (offload.py), and values may be FP16 beside BF16 keys.
-# 2026-12-24: keys and values may also differ in their last dimensions.
+# 2026-12-24: keys and values may also differ in their last dimensions. 2027-01-01:
+# PlaneCache.
 """Fixed-storage KV retention; logical recent/anchor choices match ReCaVSR."""
 
 from __future__ import annotations
@@ -133,43 +134,78 @@ class FixedKVCache:
         if self.signature is not None and self.signature != signature:
             raise ValueError("KV geometry changed within a video; reset the state.")
         self.signature = signature
-        current_ids = tuple(range(start, start + frames))
-        candidates = tuple(sorted(self.frame_to_slot)) + current_ids
-        selected = retained_frames(
-            candidates,
-            self.action,
-            initial=self.initial,
-            stride=self.stride,
-            anchors=self.anchors,
-        )
-        self.next_latent_frame += frames
+        new = self._keep(frames)
         if not self.capacity:
             return
         if self.key is None:
             tokens = (key.shape[0], self.capacity * span)
             self.key = self._allocate(key, (*tokens, *key.shape[2:]))
             self.value = self._allocate(value, (*tokens, *value.shape[2:]))
+        planes = []
+        for offset, slot in new:
+            stored = slice(slot * span, (slot + 1) * span)
+            current = slice(offset * span, (offset + 1) * span)
+            planes.append((self.key[:, stored], key[:, current]))
+            planes.append((self.value[:, stored], value[:, current]))
+        self._store(planes)
+
+    def _keep(self, frames):
+        """Forget what ``frames`` new ones push out; return (which one, its slot) of the
+        new ones to keep."""
+        start = self.next_latent_frame
+        selected = retained_frames(
+            (*sorted(self.frame_to_slot), *range(start, start + frames)),
+            self.action,
+            initial=self.initial,
+            stride=self.stride,
+            anchors=self.anchors,
+        )
+        self.next_latent_frame += frames
         self.frame_to_slot = {
             i: s for i, s in self.frame_to_slot.items() if i in selected
         }
         free = iter(
             sorted(set(range(self.capacity)) - set(self.frame_to_slot.values()))
         )
-        planes = []
+        new = []
         for i in selected:
             if i in self.frame_to_slot:
                 continue
-            slot = next(free)
-            offset = i - start
-            if offset < 0:
+            if i < start:
                 raise RuntimeError("Retention tried to resurrect an evicted KV frame.")
-            stored = slice(slot * span, (slot + 1) * span)
-            current = slice(offset * span, (offset + 1) * span)
-            planes.append((self.key[:, stored], key[:, current]))
-            planes.append((self.value[:, stored], value[:, current]))
-            self.frame_to_slot[i] = slot
-        self._store(planes)
+            self.frame_to_slot[i] = next(free)
+            new.append((i - start, self.frame_to_slot[i]))
+        return new
 
     @property
     def frame_indices(self):
         return tuple(sorted(self.frame_to_slot))
+
+
+class PlaneCache(FixedKVCache):
+    """For the KV planes of INT8 attention, a tensor [bytes] for each frame. In GPU memory
+    they stay where they are, without a copy."""
+
+    def planes(self):
+        """The planes kept, on the GPU, the newest first."""
+        if not self.frame_to_slot:
+            return []
+        stored = self.key if self.copy_stream is None else self.loaded[0][0]
+        newest = sorted(self.frame_to_slot, reverse=True)
+        return [stored[self.frame_to_slot[i]] for i in newest]
+
+    def commit(self, planes, *, start):
+        """Keep what the router wants of the new frames' ``planes``."""
+        if start != self.next_latent_frame:
+            raise ValueError("KV commits must be consecutive blocks.")
+        new = self._keep(len(planes))
+        if self.copy_stream is None:
+            stored = {**(self.key or {}), **{slot: planes[i] for i, slot in new}}
+            self.key = {slot: stored[slot] for slot in self.frame_to_slot.values()}
+        elif self.capacity:
+            if self.key is None:
+                self.key, self.value = (
+                    self._allocate(planes[0], (1, self.capacity, size))
+                    for size in (planes[0].numel(), 0)
+                )
+            self._store([(self.key[0, slot], planes[i]) for i, slot in new])

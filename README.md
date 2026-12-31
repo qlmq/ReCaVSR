@@ -29,7 +29,7 @@ This fork uses the same model and weights, and adds:
   in CPU memory when needed, without changing the output.
 - **Videos of any length:** reading and writing are streaming too, so memory use does not
   grow with the length of the video.
-- **Optional INT8:** the whole model can run in INT8, in about a third of the time per frame
+- **Optional INT8:** the whole model can run in INT8, in about a quarter of the time per frame
   and with less GPU memory. The output changes slightly.
 - **Output height:** `--height 1080` or `--height 2160` instead of a scale factor.
 - **Correct colors:** the input's color matrix and range are followed, and the output is
@@ -74,7 +74,7 @@ This fork uses the same model and weights, and adds:
    `--dit-linear int8 --dit-attention int8 --lq-proj int8 --decoder-precision int8`.
 
 The output has no audio. A JSON run report is written next to it, and existing files are not
-overwritten. The first run takes 30 to 70 seconds longer, to compile the kernels.
+overwritten. The first run takes about 30 seconds longer, to compile the kernels.
 
 ## Options
 
@@ -87,14 +87,14 @@ overwritten. The first run takes 30 to 70 seconds longer, to compile the kernels
 - `--frames 31` limits the run to a short preview.
 - `--dit-linear int8`, `--dit-attention int8`, `--lq-proj int8` and `--decoder-precision int8`
   compute the transformer's linear layers, its attention, the projection of the input frames
-  and FlashDecoder in INT8. They are independent. All four together take about 70%
-  less time per block than the default (0.30 instead of 0.97 seconds for 8 frames at 1080p,
-  1.16 instead of 3.8 at 4K), and about 5 GiB less GPU memory at 1080p. The output changes
-  slightly: 39–45 dB PSNR against the default on seven clips, while the PSNR against the
-  ground truth stayed within 0.01 dB below to 0.2 dB above the default's.
+  and FlashDecoder in INT8. They are independent. All four together take about 75%
+  less time per block than the default (0.24 instead of 0.93 seconds for 8 frames at 1080p,
+  0.91 instead of 3.65 at 4K), and about 5 GiB less GPU memory at 1080p. The output changes
+  slightly: 42–49 dB PSNR against the default on seven clips, while the PSNR against the
+  ground truth stayed within 0.05 dB below to 0.13 dB above the default's.
 - `--compile-blocks` and `--compile-decoder` turn on `torch.compile`, which is off by default.
-  It starts about 28 seconds later (minutes on the first run at an output size) and then runs
-  2–3% faster, which pays from about 10,000 frames at 1080p and 2,000 at 4K. Compiled runs
+  It starts about 30 seconds later (minutes on the first run at an output size) and then runs
+  2–3% faster, which pays from about 12,000 frames at 1080p and 2,000 at 4K. Compiled runs
   differ slightly from each other; without it, the output is the same on every run.
   `--compile-blocks` does not go with `--dit-linear int8` or `--dit-attention int8`, nor
   `--compile-decoder` with `--decoder-precision int8`.

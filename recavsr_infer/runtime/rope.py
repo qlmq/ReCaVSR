@@ -1,23 +1,17 @@
-# Modified in this fork (2026-12-24): rotary tables for the INT8 attention kernels.
+# Modified in this fork (2026-12-24): ``pairs``, for the INT8 attention kernels. 2027-01-01:
+# the tables without diffusers.
 """Bounded fixed-end temporal RoPE; spatial positions keep the original grid."""
 
 from __future__ import annotations
 
 import torch
-from diffusers.models.embeddings import get_1d_rotary_pos_embed
 
+from ..models._diffusers import get_1d_rotary_pos_embed
 from .constants import ROPE_WINDOW_LATENTS
 
 
 def rotary_table(dim, size, *, device):
-    c, s = get_1d_rotary_pos_embed(
-        dim,
-        size,
-        10000.0,
-        use_real=True,
-        repeat_interleave_real=True,
-        freqs_dtype=torch.float64,
-    )
+    c, s = get_1d_rotary_pos_embed(dim, size, 10000.0)
     return c.to(device), s.to(device)
 
 
@@ -102,18 +96,6 @@ class RollingRoPE:
                 dtype=torch.int32,
             )
         return origin, self._query_positions[values]
-
-    def tables(self, start, frames):
-        """(cosines, sines) for the INT8 kernels: by absolute latent frame, row, column."""
-        from ..kernels.int8_qkv import rope_tables
-
-        device = self.temporal_cos.device
-        frequencies = [
-            10000.0 ** (-torch.arange(0, dim, 2, device=device).double() / dim)
-            for dim in (self.temporal_dim, self.spatial_dim, self.spatial_dim)
-        ]
-        half = self.spatial_cos.shape[-1] // 2
-        return rope_tables(frequencies, start, frames, self.height, self.width, half)
 
     def spatial(self, x):
         framed = x.reshape(

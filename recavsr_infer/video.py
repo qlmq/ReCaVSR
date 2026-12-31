@@ -1,15 +1,19 @@
 # Modified in this fork (2026-12-21): blocks are assembled from a stream of frames and
 # moved to the GPU piece by piece; reading and writing videos moved to media.py; an
 # output size can come from its height. 2026-12-22: the output size moved to sizing.py.
-# 2026-12-24: LQBlock.tokens, the frames in INT8 for int8_conv.py.
+# 2026-12-24: LQBlock.tokens, the frames in INT8 for int8_conv.py. 2027-01-01: these are
+# copied ahead on a stream of their own, once for the DiT and the decoder.
 """Blockwise model input."""
 
 from __future__ import annotations
+
+from functools import lru_cache
 
 import cv2
 import torch
 import torch.nn.functional as F
 
+from .kernels.pixels import PATCH, to_tokens
 from .runtime.constants import BODY_RGB_FRAMES, PREFIX_RGB_FRAMES, SPATIAL_TOKEN_STRIDE
 
 
@@ -48,12 +52,16 @@ class LQBlock:
     pads any range of them on the GPU when it is needed (at 4K the whole first
     block in FP32 would hold 2 GiB while the transformer runs). A block that is
     not full repeats its last frame; only valid frames are written out.
+
+    ``stem``: a function of a frame's tokens whose results ``tokens`` leaves in
+    ``features``, so that the decoder need not send the frames to the GPU again.
     """
 
-    def __init__(self, frames, length, *, device):
+    def __init__(self, frames, length, *, device, stem=None):
         if not 1 <= len(frames) <= length:
             raise ValueError("Invalid temporal block.")
         self.frames, self.length, self.device = frames, length, device
+        self.stem, self.features = stem, []
         self.size = tuple(frames[0].shape[:2])
         height, width = self.size
         self.padding = (
@@ -86,30 +94,30 @@ class LQBlock:
             result[:, :, index - start] = x
         return result
 
-    def tokens(self, patch):
-        """The frames as INT8 [T * rows * columns, 3 * patch * patch], value - 128: a
-        token per square of ``patch`` pixels, channel by channel, padded as ``tensor``."""
-        pw, ph = self.padding
-        height, width = self.shape[3:]
-        result = torch.empty(
-            (self.length, height // patch, width // patch, 3 * patch * patch),
-            dtype=torch.int8, device=self.device,
-        )  # fmt: skip
-        for index in range(self.length):
-            if index >= len(self.frames):
-                result[index] = result[index - 1]
-                continue
-            x = self.frames[index].to(self.device, non_blocking=True).permute(2, 0, 1)
-            for axis, amount in ((2, pw), (1, ph)):
-                if amount:  # the pixels before the edge, mirrored, or the edge repeated
-                    size = x.shape[axis]
-                    place = torch.arange(size + amount, device=self.device)
-                    mirrored = 2 * (size - 1) - place if amount < size else size - 1
-                    x = x.index_select(axis, torch.where(place < size, place, mirrored))
-            x = x.reshape(3, height // patch, patch, width // patch, patch)
-            x = x.permute(1, 3, 0, 2, 4).flatten(2)
-            result[index] = (x ^ 128).view(torch.int8)
-        return result.flatten(0, 2)
+    def tokens(self, turn=None):
+        """The frames as tokens (kernels/pixels.py), padded as ``tensor``: INT8 [T * rows *
+        columns, VALUES], or what ``turn`` makes of these, a frame at a time."""
+        rows, columns = (size // PATCH for size in self.shape[3:])
+        # On a stream of their own, while the GPU still works on the block before.
+        main, copies = torch.cuda.current_stream(self.device), _copy_stream(self.device)
+        with torch.cuda.stream(copies):
+            frames = [x.to(self.device, non_blocking=True) for x in self.frames]
+        main.wait_stream(copies)
+        result, self.features = [], []
+        for frame in frames:
+            frame.record_stream(main)
+            x = to_tokens(frame, rows, columns, half=turn is not None)
+            result.append(x if turn is None else turn(x))
+            if self.stem is not None:
+                self.features.append(self.stem(x))
+        repeated = self.length - len(frames)
+        self.features += self.features[-1:] * repeated
+        return torch.cat(result + result[-1:] * repeated)
+
+
+@lru_cache(maxsize=1)
+def _copy_stream(device):
+    return torch.cuda.Stream(device)
 
 
 def quantize_rgb(rgb: torch.Tensor, white: int, dtype: torch.dtype) -> torch.Tensor:

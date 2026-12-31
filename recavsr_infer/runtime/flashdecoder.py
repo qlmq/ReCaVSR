@@ -1,7 +1,8 @@
 # Modified in this fork (2026-12-21): the LR condition may be an LQBlock, normalized on
 # the GPU one latent's frames at a time, and the compiled step has two input shapes
 # instead of four, so that it compiles twice. 2026-12-24: INT8, and linear layers' weights
-# converted to BF16 once instead of in every call.
+# converted to BF16 once instead of in every call. 2027-01-01: in INT8, the condition's first
+# layer runs with the DiT's (LQBlock.features), and the result can be finished frames.
 """Optional LR-conditioned FlashDecoder with explicit per-video streaming state."""
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from safetensors.torch import load_file
 
 from ..models.flashdecoder.flashdecoder_wan22 import FlashDecoder, FlashDecoderState
 from ..video import LQBlock
+from ..weights import Uninitialized
 
 
 def load_flashdecoder(vae_config, checkpoint_path, *, device="cuda:0", int8=False):
@@ -38,7 +40,8 @@ def load_flashdecoder(vae_config, checkpoint_path, *, device="cuda:0", int8=Fals
         )
     # CPU construction preserves nonpersistent RoPE buffers. The parameters load in
     # FP32, and the norms keep it; the session applies BF16 autocast.
-    model = FlashDecoder.from_variant(**config)
+    with Uninitialized():
+        model = FlashDecoder.from_variant(**config)
     weights = load_file(path)
     if any(t.dtype != torch.float32 for t in weights.values()):
         raise ValueError("FlashDecoder weights must retain their original FP32 dtype.")
@@ -64,10 +67,16 @@ def load_flashdecoder(vae_config, checkpoint_path, *, device="cuda:0", int8=Fals
 
 
 class FlashDecoderSession:
-    """Normalized DiT latents + target-resolution LQ -> [-1,1] RGB chunks."""
+    """Normalized DiT latents + target-resolution LQ -> [-1,1] RGB chunks, or from an INT8
+    model with ``finished`` = (height, width, deep) frames in integers
+    (kernels/pixels.py)."""
 
-    def __init__(self, model, *, compile_decoder=False, compile_mode="default"):
+    def __init__(
+        self, model, *, compile_decoder=False, compile_mode="default", finished=None
+    ):
         self.model = model
+        self.finished = finished if model.int8 else None
+        self.stem = model.stem_tokens if model.int8 else None  # for LQBlock
         self.state = model.init_state()
         device = next(model.parameters()).device
         dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
@@ -182,7 +191,10 @@ class FlashDecoderSession:
         for i in range(latents.shape[2]):
             take = 1 if self.state.frame_index == 0 else 4
             raw = latents[:, :, i : i + 1].to(self.mean.dtype) * self.std + self.mean
-            if isinstance(lr_up, LQBlock):
+            lr = features = None
+            if isinstance(lr_up, LQBlock) and lr_up.features:
+                features = torch.stack(lr_up.features[offset : offset + take])
+            elif isinstance(lr_up, LQBlock):
                 lr = lr_up.tensor(self.mean.dtype, offset, offset + take)
             else:
                 lr = lr_up[:, :, offset : offset + take]
@@ -198,9 +210,11 @@ class FlashDecoderSession:
                         raw[:, :, 0],
                         self.state,
                         lr_up=lr,
+                        lr_features=features,
+                        finished=self.finished,
                     )
             offset += take
-            yield rgb.clamp(-1, 1)
+            yield rgb.clamp(-1, 1) if self.finished is None else rgb
 
 
 def decode_block(session, latents, lq):

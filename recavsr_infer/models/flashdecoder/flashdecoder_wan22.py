@@ -1,5 +1,5 @@
 # Modified in this fork (2026-12-24): fused rotary embedding (the same values), and use_int8
-# for inference with INT8 blocks (_int8.py).
+# for inference with INT8 blocks (_int8.py). 2027-01-01: the last layers in INT8, too.
 """LR-conditioned streaming FlashDecoder-S for Wan2.2 latents.
 
 Inference-only adaptation of this project's trained FlashDecoder implementation.
@@ -24,6 +24,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from ...kernels.fused import rotate_heads
+from ...kernels.pixels import to_frames
 
 
 def _validate_spatial_window(window):
@@ -488,20 +489,21 @@ class _StreamingTransformer(nn.Module):
             raise ValueError("INT8 blocks need a window of two groups of frames.")
         for index, block in enumerate(self.blocks):
             self.blocks[index] = Int8Block(block, frames=frames, shifted=index % 2 == 1)
-        self.int8 = True
+        self.int8, self.attention = True, None
 
     def _forward_int8(self, hidden, caches, frames, height, width, first_frame):
-        from ...kernels.int8_qkv import rope_tables
+        from ._int8 import FrameAttention
 
-        rope = self.rope
-        frequencies = rope.temporal_inv_freq, rope.height_inv_freq, rope.width_inv_freq
-        tables = rope_tables(
-            frequencies, first_frame, frames, height, width, rope.head_dim // 2
-        )
+        attention = self.attention
+        if attention is None or (attention.height, attention.width) != (height, width):
+            eps = self.blocks[0].key_norm.eps, self.blocks[0].value_norm.eps
+            attention = FrameAttention(height, width, frames, eps, hidden.device)
+            self.attention = attention
+        attention.start(first_frame, frames)
         hidden = hidden.contiguous()
         new = []
         for block, cache in zip(self.blocks, caches, strict=True):
-            hidden, cache = block(hidden, cache, tables, height, width)
+            hidden, cache = block(hidden, cache, attention)
             new.append(cache)
         return hidden, tuple(new)
 
@@ -723,6 +725,7 @@ class FlashDecoder(nn.Module):
         self.lr_stem = nn.Linear(3 * 16 * 16, 48)
         self.lr_early_projection = nn.Linear(4 * 48, dim, bias=False)
         self.lr_late_projection = nn.Linear(48, dim, bias=False)
+        self.int8 = False
 
     def _validate_lr(self, latents, lr_up, *, pixel_frames):
         if lr_up is None:
@@ -749,6 +752,16 @@ class FlashDecoder(nn.Module):
         features = self.lr_stem(packed.to(dtype=latents.dtype))
         height, width = height // 16, width // 16
         features = features.reshape(batch, frames, height, width, 48)
+        return self._project_lr(features, first_chunk=first_chunk)
+
+    def stem_tokens(self, tokens):
+        """``lr_stem`` in INT8 inference for a frame of LQBlock.tokens [N, 768], where a
+        value s stands for (s + 0.5) / 127.5: FP16 [N, 48]."""
+        return torch.addmm(self.stem_shift, tokens.half(), self.stem_weight)
+
+    def _project_lr(self, features, *, first_chunk):
+        """``_encode_lr`` from the stem's output [batch, frames, height, width, 48]."""
+        batch, _, height, width, _ = features.shape
         if first_chunk:
             # Repeat only the actual first frame. Never repad each later chunk.
             features = torch.cat(
@@ -794,12 +807,17 @@ class FlashDecoder(nn.Module):
         """Inference on CUDA: INT8 linear layers and attention in the transformer blocks
         and the layers after them (changes the output slightly)."""
         from ...kernels.int8_linear import Int8Linear
+        from ._int8 import Int8Head
 
+        self.int8 = True
+        weight = self.lr_stem.weight.float().T / 127.5
+        shift = self.lr_stem.bias.float() + 0.5 * weight.sum(0)
+        self.register_buffer("stem_weight", weight.half().contiguous())
+        self.register_buffer("stem_shift", shift.half())
         self.backbone.use_int8(1)
         self.temporal_refinement.use_int8(self.temporal_factor)
         self.temporal_projection = Int8Linear(self.temporal_projection)
-        expand, _, project = self.spatial_projection
-        self.spatial_projection = nn.Sequential(Int8Linear(expand, silu=True), project)
+        self.spatial_projection = Int8Head(self.spatial_projection)
 
     def init_state(self) -> FlashDecoderState:
         """Create an empty explicit streaming state."""
@@ -815,11 +833,17 @@ class FlashDecoder(nn.Module):
         state: FlashDecoderState,
         *,
         lr_up: torch.Tensor | None = None,
+        lr_features: torch.Tensor | None = None,
+        finished=None,
     ) -> tuple[torch.Tensor, FlashDecoderState]:
         """Decode one latent frame and return its RGB chunk plus updated state.
 
         The first latent frame produces one RGB frame. Every subsequent latent
         frame produces ``temporal_factor`` RGB frames.
+
+        In INT8 inference, ``lr_features`` [frames, tokens, 48] of ``stem_tokens`` may
+        take the place of ``lr_up``, and with ``finished``, the last arguments of
+        ``to_frames``, that makes the result.
         """
         if latent_frame.ndim != 4:
             raise ValueError(
@@ -843,14 +867,20 @@ class FlashDecoder(nn.Module):
             width=width,
         )
 
-        self._validate_lr(
-            latent_frame,
-            lr_up,
-            pixel_frames=1 if state.frame_index == 0 else 4,
-        )
-        lr_features = self._encode_lr(
-            latent_frame, lr_up, first_chunk=state.frame_index == 0
-        )
+        if lr_features is None:
+            self._validate_lr(
+                latent_frame,
+                lr_up,
+                pixel_frames=1 if state.frame_index == 0 else 4,
+            )
+            lr_features = self._encode_lr(
+                latent_frame, lr_up, first_chunk=state.frame_index == 0
+            )
+        else:
+            lr_features = self._project_lr(
+                lr_features.reshape(batch_size, -1, height, width, 48),
+                first_chunk=state.frame_index == 0,
+            )
         hidden_states = latent_frame.permute(0, 2, 3, 1)
         hidden_states = self.latent_projection(hidden_states)
         hidden_states = hidden_states.reshape(batch_size, height * width, self.dim)
@@ -890,31 +920,37 @@ class FlashDecoder(nn.Module):
             first_frame=self.temporal_factor * state.frame_index,
         )
 
+        frames = self.temporal_factor
+        if self.int8 and state.frame_index == 0:  # only the last one is shown
+            hidden_states, frames = hidden_states[:, -height * width :], 1
         pixels = self.spatial_projection(hidden_states)
-        pixels = pixels.view(
-            batch_size,
-            self.temporal_factor,
-            height,
-            width,
-            self.out_channels * self.spatial_factor * self.spatial_factor,
-        )
-        pixels = pixels.permute(0, 1, 4, 2, 3).reshape(
-            batch_size * self.temporal_factor,
-            self.out_channels * self.spatial_factor * self.spatial_factor,
-            height,
-            width,
-        )
-        pixels = F.pixel_shuffle(pixels, self.spatial_factor)
-        pixels = pixels.view(
-            batch_size,
-            self.temporal_factor,
-            self.out_channels,
-            height * self.spatial_factor,
-            width * self.spatial_factor,
-        ).permute(0, 2, 1, 3, 4)
+        if finished is not None:
+            pixels = to_frames(pixels, height, width, *finished)
+        else:
+            pixels = pixels.view(
+                batch_size,
+                frames,
+                height,
+                width,
+                self.out_channels * self.spatial_factor * self.spatial_factor,
+            )
+            pixels = pixels.permute(0, 1, 4, 2, 3).reshape(
+                batch_size * frames,
+                self.out_channels * self.spatial_factor * self.spatial_factor,
+                height,
+                width,
+            )
+            pixels = F.pixel_shuffle(pixels, self.spatial_factor)
+            pixels = pixels.view(
+                batch_size,
+                frames,
+                self.out_channels,
+                height * self.spatial_factor,
+                width * self.spatial_factor,
+            ).permute(0, 2, 1, 3, 4)
 
-        if state.frame_index == 0:
-            pixels = pixels[:, :, self.temporal_factor - 1 :, :, :]
+            if state.frame_index == 0:
+                pixels = pixels[:, :, frames - 1 :, :, :]
 
         next_state = FlashDecoderState(
             backbone=backbone_cache,

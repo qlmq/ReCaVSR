@@ -1,12 +1,17 @@
 # Added in this fork (2026-12-24). Licensed under the Apache License, Version 2.0,
-# like the rest of ReCaVSR (see LICENSE).
+# like the rest of ReCaVSR (see LICENSE). 2027-01-01: fewer channels for enlarged frames.
 """INT8 streaming projection of the LQ frames (``--lq-proj int8``).
 
 The two causal convolutions of LQ4xProj (kernel 4x3x3) as matrix products over tokens
 [frame, row, column] of channels: a Triton program gathers its outputs' input tokens for
-one kernel position after the other. The first convolution's input is the 8-bit frames
-themselves, so its INT8 values are exact and the whole sum stays in INT32; the second
-one's has a scale per token, and its sums turn to FP32 after every step.
+one kernel position after the other. Tokens have a scale each, and the sums turn to FP32
+after every step.
+
+The first convolution's input is 16x16 pixels of the enlarged frames, 768 values. The more
+the frames are enlarged, the fewer of them say anything new (108 at 4x): a small product
+turns them into the 128 to 512 directions that matter, for which the convolution is made
+anew. For hardly enlarged frames, where that would not do, the input is the 8-bit frames
+themselves: these INT8 values are exact, and the whole sum stays in INT32.
 """
 
 from __future__ import annotations
@@ -17,11 +22,16 @@ import triton.language as tl
 from torch import nn
 
 from .int8_linear import Int8Linear, quantize
+from .pixels import PATCH
 
 # (BM, BN, BK, warps, stages), the fastest on an RTX 4070 Ti Super.
 _PIXELS = (256, 128, 128, 8, 3)
-_TOKENS = (128, 64, 128, 4, 3)
+_TOKENS = (128, 128, 64, 4, 3)
 _GROUP = 8
+# How many directions may stand for a token's 768 values, and how much of the convolution's
+# output the others may have at most. In pictures it is less than what INT8 weights cost.
+_DIRECTIONS = range(128, 513, 64)
+_LEFT_OUT = 4e-5
 
 
 @triton.jit(do_not_specialize=["M", "FIRST", "HEIGHT", "WIDTH"])
@@ -91,9 +101,11 @@ class _State:
 class Int8CausalConv(nn.Module):
     """A CUDA CausalConv3d on tokens, with INT8 weights."""
 
-    def __init__(self, conv, *, pixels):
+    def __init__(self, conv, *, pixels, weight=None):
+        """``weight``: used in place of that of ``conv``, for other input channels."""
         super().__init__()
-        self.outputs, self.channels, *kernel = conv.weight.shape
+        weight = conv.weight if weight is None else weight
+        self.outputs, self.channels, *kernel = weight.shape
         self.pixels, self.stride = pixels, conv.stride[1]
         self.config = _PIXELS if pixels else _TOKENS
         _, block_n, block_k, *_ = self.config
@@ -102,7 +114,7 @@ class Int8CausalConv(nn.Module):
             or self.channels % block_k or self.outputs % block_n
         ):  # fmt: skip
             raise ValueError("Unexpected convolution for the INT8 LQ projection.")
-        weight = conv.weight.flatten(2).transpose(1, 2).flatten(1)  # [N, position, C]
+        weight = weight.flatten(2).transpose(1, 2).flatten(1)  # [N, position, C]
         values, scales, _, _ = quantize(weight)
         offset = None
         if pixels:
@@ -146,12 +158,88 @@ class Int8CausalConv(nn.Module):
         return output
 
 
-class Int8LQProj(nn.Module):
-    """LQ4xProj.forward_streaming on CUDA, from the frames in 8 bits."""
+def _enlarged_line(scale, correlation):
+    """How 16 pixels in a row of a frame that was enlarged ``scale`` times vary together
+    [16, 16], for any place of the 16, when a pixel of the small frame and its neighbour have
+    ``correlation``."""
+    pixels = torch.arange(PATCH, dtype=torch.float64)
+    starts = {round(PATCH * token / scale % 1, 6) for token in range(64)}
+    total = torch.zeros(PATCH, PATCH, dtype=torch.float64)
+    for start in starts:  # of the 16 between two pixels of the small frame
+        place = start + (pixels + 0.5) / scale + 0.5
+        before = place.floor()
+        part = place - before
+        apart = before[:, None] - before[None]
+        for i, own in ((0, 1 - part), (1, part)):  # bilinear: of two pixels each
+            for j, other in ((0, 1 - part), (1, part)):
+                total += own[:, None] * other[None] * correlation ** (apart + i - j).abs()
+    return total / len(starts)
 
-    def __init__(self, projection):
+
+def _directions(weight, scale):
+    """The directions of 16x16 pixels enlarged ``scale`` (height, width) times that matter to
+    the first convolution: matrices ``there`` [directions, 768] and ``back`` [768,
+    directions], with back @ there @ pixels close to the pixels; None if too many do."""
+    # How pixels vary: colors less than brightness and at half the resolution, as in videos;
+    # a little of anything else that enlarged frames can hold; and the rounding to 8 bits.
+    luma, chroma, any_color = (
+        torch.kron(*(_enlarged_line(times * size, near) for size in scale))
+        for times, near in ((1, 0.8), (2, 0.9), (1, 0.0))
+    )
+    axes = torch.tensor([[1, 1, 1], [1, 0, -1], [1, -2, 1]], dtype=torch.float64)
+    axes = axes / axes.norm(dim=1, keepdim=True)  # gray, and two of color
+    varies = 1e-5 * torch.eye(3 * PATCH**2, dtype=torch.float64)
+    for axis, share, plane in zip(axes, (1, 0.06, 0.02), (luma, chroma, chroma)):
+        varies += torch.kron(torch.outer(axis, axis), share * plane + 1e-3 * any_color)
+    sizes, axes = torch.linalg.eigh(varies)
+    sizes = sizes.clamp(min=1e-6).sqrt()
+    root = axes * sizes  # root @ root^T = varies
+    # The directions of which most of the output comes. (Only the large product is for the
+    # GPU: there, FP64 is slow and the first eigh loads a library for 0.3 s.)
+    channels = weight.float().transpose(0, 1).flatten(1)
+    moved = root.T @ (channels @ channels.T).double().cpu() @ root
+    shares, chosen = torch.linalg.eigh(moved)
+    # Either sign would do, and which one comes depends on the number of CPU threads: take the
+    # one that agrees with a fixed pattern, which looks like nothing in a picture.
+    pattern = torch.arange(1, 3 * PATCH**2 + 1, dtype=torch.float64).square().cos()
+    chosen = chosen * torch.where(pattern @ root @ chosen < 0, -1.0, 1.0)
+    shares, chosen = shares.flip(0), chosen.flip(1)
+    left_out = 1 - shares.cumsum(0) / shares.sum()
+    count = next((n for n in _DIRECTIONS if left_out[n - 1] < _LEFT_OUT), None)
+    if count is None:
+        return None
+    shares, chosen = shares[:count], chosen[:, :count]
+    # INT8 has one scale for the values of a token, and one for the weights of an output. The
+    # errors are lowest when each side takes half of a direction's size (in dB), and when no
+    # channel stands out: a rotation gives every channel a part of all directions, foremost
+    # of the first one, the brightness.
+    place = torch.arange(count, dtype=torch.float64)
+    turn = torch.cos(torch.pi / count * (place[:, None] + 0.5) * place) * (2 / count) ** 0.5
+    turn[:, 0] *= 0.5**0.5
+    size = shares**0.25
+    there, back = turn * size @ chosen.T @ (axes / sizes).T, root @ chosen @ (turn / size).T
+    return there.to(weight.device), back.to(weight.device)
+
+
+class Int8LQProj(nn.Module):
+    """LQ4xProj.forward_streaming on CUDA, from the frames in 8 bits. ``scale``: how many
+    times (height, width) the frames were enlarged, if that is known."""
+
+    def __init__(self, projection, scale=None):
         super().__init__()
-        self.conv1 = Int8CausalConv(projection.conv1, pixels=True)
+        directions = weight = shift = None
+        if scale is not None:
+            directions = _directions(projection.conv1.weight, scale)
+        if directions is not None:
+            there, back = directions
+            weight = torch.einsum("ncthw,cd->ndthw", projection.conv1.weight.double(), back)
+            weight = weight.to(torch.bfloat16)
+            # A value s of LQBlock.tokens is (s + 0.5) / 127.5.
+            directions = (there.T / 127.5).half().contiguous()
+            shift = (there.sum(1) * (0.5 / 127.5)).half()
+        self.register_buffer("directions", directions)
+        self.register_buffer("shift", shift)
+        self.conv1 = Int8CausalConv(projection.conv1, pixels=directions is None, weight=weight)
         self.conv2 = Int8CausalConv(projection.conv2, pixels=False)
         for index, norm in enumerate((projection.norm1, projection.norm2), 1):
             weight = norm.weight.detach().float().flatten().contiguous()
@@ -162,12 +250,19 @@ class Int8LQProj(nn.Module):
     def create_streaming_state(self):
         return _State(), _State()
 
+    def turn(self, tokens):
+        """Tokens of pixels to ``directions``."""
+        return torch.addmm(self.shift, tokens.half(), self.directions)
+
     def forward_streaming(self, block, state, residual):
         """residual [1, tokens, C] + the projection of an LQBlock."""
-        tokens = block.tokens(16)
-        height, width = block.shape[3] // 16, block.shape[4] // 16
-        hidden = self.conv1(tokens, None, state[0], height, width)
-        del tokens
+        height, width = (size // PATCH for size in block.shape[3:])
+        if self.directions is None:
+            values, scales = block.tokens(), None
+        else:
+            values, scales, _, _ = quantize(block.tokens(self.turn))
+        hidden = self.conv1(values, scales, state[0], height, width)
+        del values
         values, scales, _, _ = quantize(
             hidden, rms_norm=(self.eps[0], self.norm1), silu=True
         )
