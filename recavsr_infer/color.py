@@ -3,7 +3,7 @@
 # refvsr_inference/color.py (Apache License 2.0).
 """YUV <-> RGB conversion with the right matrix, range and chroma siting.
 
-The same file in the RelayVSR, ReCaVSR and SwiftVR forks: change them together.
+The same file in the RelayVSR, ReCaVSR, SwiftVR and SeedVR forks: change them together.
 
 PyAV's ``to_ndarray`` / ``from_ndarray`` convert with swscale's defaults:
 BT.601 whatever the tags say, centered chroma, and no tags on the result.
@@ -25,6 +25,7 @@ from fractions import Fraction
 
 import av
 import av.filter
+import numpy as np
 
 # AVColorSpace -> the scale filter's color matrix names.
 _MATRICES = {
@@ -38,6 +39,9 @@ LIMITED_RANGE = 1  # AVCOL_RANGE_MPEG
 # White of 16-bit RGB for YUVEncoderInput. swscale scales rgb48 as 255 * 256,
 # so 65535 came out as 10-bit Y 943 instead of 940; at 65280 it is 940.
 RGB48_WHITE = 65280
+# swscale reads 8-bit RGB 16 pixels at a time: up to 48 bytes past the end of an image whose
+# width is not a multiple of 16. An array that it reads in place needs room for that.
+ROOM_AFTER = 128
 _FLAGS = "flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp"
 
 
@@ -117,16 +121,27 @@ class YUVEncoderInput:
 
     def __init__(self, pixel_format):
         self.pixel_format = pixel_format
-        self.graph = self.key = None
+        self.graph = self.key = self.copy = None
 
-    def __call__(self, rgb):
+    def __call__(self, rgb, in_place=False):
+        """``in_place`` saves a copy: for a contiguous array with ROOM_AFTER more values
+        behind it in the same memory."""
         source = "rgb48le" if rgb.dtype.itemsize == 2 else "rgb24"
         height, width = rgb.shape[:2]
         if (width, height, source) != self.key:
             options = "in_range=pc:out_color_matrix=bt709:out_range=tv:out_chroma_loc=left"
             self.graph = _graph(width, height, source, self.pixel_format, options)
             self.key = (width, height, source)
-        frame = av.VideoFrame.from_ndarray(rgb, format=source)
+            self.copy = None
+        if not in_place:
+            if self.copy is None:
+                memory = np.empty(rgb.size + ROOM_AFTER, rgb.dtype)
+                self.copy = memory[: rgb.size].reshape(rgb.shape)
+            np.copyto(self.copy, rgb)
+            rgb = self.copy
+        # The frame reads this memory: from_ndarray's copy took longer than the conversion,
+        # and it held the GIL, which the thread that feeds the GPU needs.
+        frame = av.VideoFrame.from_numpy_buffer(rgb, format=source)
         self.graph.push(frame)
         out = self.graph.pull()
         out.colorspace = out.color_primaries = out.color_trc = BT709

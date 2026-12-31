@@ -3,7 +3,7 @@
 # refvsr_inference/encoding.py (Apache License 2.0).
 """Output video encoders: the codec table, per-codec defaults and validation.
 
-The same file in the RelayVSR, ReCaVSR and SwiftVR forks except for the part marked as
+The same file in the RelayVSR, ReCaVSR, SwiftVR and SeedVR forks except for the part marked as
 the engine's below: change them together. The option names follow FlashVSR+
 (``--video-codec``, ``--video-preset``, ``--video-tune``, ...). The engine's own codec
 defaults to its original settings (below); the other codecs, which the originals do
@@ -29,7 +29,7 @@ import numpy as np
 
 from .color import tag_bt709
 
-# --- This engine's part; the rest is the same in RelayVSR, ReCaVSR and SwiftVR. ---
+# --- This engine's part; the rest is the same in the four forks. ---
 # With nothing given: ReCaVSR's original settings, libx264 medium, CRF 18, no tune,
 # 8-bit 4:2:0.
 DEFAULT_VIDEO_CODEC = "libx264"

@@ -1,10 +1,10 @@
 # Added in this fork (2026-12-22). Licensed under the Apache License, Version 2.0,
 # like the rest of ReCaVSR (see LICENSE). Adapted from the RelayVSR fork's
 # refvsr_inference/writer.py (Apache License 2.0).
-"""Video output: frames are encoded on a background thread into a temporary file next
+"""Video output: frames are encoded on background threads into a temporary file next
 to the output, which is moved into place only when the video is complete.
 
-The same file in the RelayVSR, ReCaVSR and SwiftVR forks: change them together.
+The same file in the RelayVSR, ReCaVSR, SwiftVR and SeedVR forks: change them together.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import os
 import queue
 import tempfile
 import threading
+import time
 from fractions import Fraction
 from pathlib import Path
 
@@ -21,7 +22,7 @@ import av
 import numpy as np
 import torch
 
-from .color import YUVEncoderInput
+from .color import ROOM_AFTER, YUVEncoderInput
 from .encoding import CONTAINER_FORMATS
 
 
@@ -52,24 +53,26 @@ class VideoWriter:
     .mkv); frames are uint8 RGB, or uint16 RGB with white at color.RGB48_WHITE for
     10-bit output, written as BT.709 limited range.
 
-    Color conversion, encoding and muxing run on a background thread, so the encoder
-    works while the model computes the next frames (a CPU encoder at 4K took as long
-    per frame as the model). ``write`` hands frames over through a short queue and
-    raises the thread's error, if it had one. Every wait has a short timeout, so Ctrl+C
-    (and "cancel") interrupts it on Windows too.
+    Encoding and muxing run on a background thread, so the encoder works while the model
+    computes the next frames (a CPU encoder at 4K took as long per frame as the model).
+    The color conversion runs on another one, so the encoder does not wait for it either.
+    ``write`` hands frames over through a short queue and raises the threads' error, if
+    they had one. Every wait has a short timeout, so Ctrl+C (and "cancel") interrupts it
+    on Windows too.
 
     A CUDA frame is copied into a reused page-locked buffer on a separate stream,
-    without waiting for the GPU: the thread waits for the copy, so the caller can queue
-    the next frame's work while this one finishes.
+    without waiting for the GPU: the converting thread waits for the copy, so the caller
+    can queue the next frame's work while this one finishes.
 
-    The thread also writes what the encoder still holds at the end, so a cancel works
+    The encoder's thread also writes what it still holds at the end, so a cancel works
     there too: SVT-AV1 is busy with that for tens of seconds at 4K, up to 10 s of it in
     one call. An error or a cancel does not wait for such a call to return. Nor is the
     encoder freed unless it finished: freeing SVT-AV1 waits for all the frames it holds
     (80 s for 40 frames at 4K). It ends with the process.
     """
 
-    STOP_SECONDS = 1  # how long to wait for the thread after an error or a cancel
+    STOP_SECONDS = 1  # how long to wait for the threads after an error or a cancel
+    CONVERTED_FRAMES = 2  # of the frames that wait for the encoder, those already YUV
 
     def __init__(self, path, rate, encoder, *, prefix, queue_frames=4):
         """``prefix`` starts the temporary file's name; up to ``queue_frames`` frames
@@ -81,10 +84,11 @@ class VideoWriter:
         self.frames = 0  # frames handed to write()
         self.encoded = 0  # frames the thread has encoded
         self.error = None
-        self.queue = queue.Queue(maxsize=queue_frames)
+        self.queue = queue.Queue(maxsize=max(1, queue_frames - self.CONVERTED_FRAMES))  # RGB
+        self.converted = queue.Queue(maxsize=self.CONVERTED_FRAMES)  # YUV
         self.stop = threading.Event()
         self.container_lock = threading.Lock()  # the thread uses it, __exit__ closes it
-        self.thread = None
+        self.threads = []
         self.copy_stream = None
         self.buffers = None  # free page-locked buffers for CUDA frames
 
@@ -105,8 +109,14 @@ class VideoWriter:
         except BaseException:
             self.temporary.unlink(missing_ok=True)
             raise
-        self.thread = threading.Thread(target=self._run, name="video-writer", daemon=True)
-        self.thread.start()
+        self.threads = [
+            threading.Thread(target=self._run, args=(work,), name=name, daemon=True)
+            for name, work in (
+                ("video-converter", self._convert_frames), ("video-writer", self._encode_frames)
+            )
+        ]
+        for thread in self.threads:
+            thread.start()
         return self
 
     def write(self, frame):
@@ -119,27 +129,41 @@ class VideoWriter:
             item = self._copy_from_gpu(frame)
         else:
             item = frame.numpy() if isinstance(frame, torch.Tensor) else frame
-        self._put(item)
+        self._put(self.queue, item)
         self.frames += 1
 
-    def _put(self, item):
-        while True:
+    def _put(self, target, item):
+        while not self.stop.is_set():
             self._raise_error()
             try:
-                self.queue.put(item, timeout=0.1)
+                target.put(item, timeout=0.1)
                 return
             except queue.Full:
                 continue
+
+    def _items(self, source):
+        """The items of a queue up to None, or until the threads have to stop."""
+        while not self.stop.is_set():
+            try:
+                item = source.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if item is None:
+                return
+            yield item
 
     def _copy_from_gpu(self, frame):
         """Start copying ``frame`` to a free page-locked buffer; return
         (buffer, copy-done event) without waiting for the copy."""
         if self.buffers is None:
             self.copy_stream = torch.cuda.Stream(frame.device)
-            # The queue's frames, the one being encoded, and the one being copied.
+            # The queue's frames, the one being converted, and the one being copied.
             self.buffers = queue.Queue()
-            for _ in range(self.queue_frames + 2):
-                self.buffers.put(torch.empty(frame.shape, dtype=frame.dtype, pin_memory=True))
+            for _ in range(self.queue.maxsize + 2):
+                memory = torch.empty(
+                    frame.numel() + ROOM_AFTER, dtype=frame.dtype, pin_memory=True
+                )
+                self.buffers.put(memory[: frame.numel()].view(frame.shape))
         while True:
             self._raise_error()
             try:
@@ -164,28 +188,33 @@ class VideoWriter:
         if self.error is not None:
             raise RuntimeError(f"Encoding failed: {self.error}") from self.error
 
-    def _run(self):
+    def _run(self, work):
         try:
-            while not self.stop.is_set():
-                try:
-                    item = self.queue.get(timeout=0.1)
-                except queue.Empty:
-                    continue
-                if item is None:
-                    self._flush()
-                    return
-                if isinstance(item, tuple):  # a CUDA frame being copied
-                    buffer, copied = item
-                    copied.synchronize()
-                    self._encode(buffer.numpy())
-                    self.buffers.put(buffer)
-                else:
-                    self._encode(item)
+            work()
         except BaseException as error:  # reported by write() / finish()
-            self.error = error
+            if self.error is None:
+                self.error = error
 
-    def _encode(self, rgb):
-        height, width = rgb.shape[:2]
+    def _convert_frames(self):
+        for item in self._items(self.queue):
+            if isinstance(item, tuple):  # a CUDA frame being copied
+                buffer, copied = item
+                copied.synchronize()
+                yuv = self.to_yuv(buffer.numpy(), in_place=True)
+                self.buffers.put(buffer)
+            else:
+                yuv = self.to_yuv(item)
+            self._put(self.converted, yuv)
+        self._put(self.converted, None)
+
+    def _encode_frames(self):
+        for yuv in self._items(self.converted):
+            self._encode(yuv)
+        if not self.stop.is_set():
+            self._flush()
+
+    def _encode(self, yuv):
+        height, width = yuv.height, yuv.width
         if self.stream is None:
             with self.container_lock:
                 if self.stop.is_set():
@@ -199,7 +228,6 @@ class VideoWriter:
             self.stream = stream
         if (height, width) != (self.stream.height, self.stream.width):
             raise ValueError("Output dimensions changed.")
-        yuv = self.to_yuv(rgb)
         # The filter graph's frames carry its 1/1000 time base: number them in
         # the encoder's, 1/fps (add_stream's rate), instead.
         yuv.time_base = 1 / self.rate
@@ -222,15 +250,12 @@ class VideoWriter:
                     return
                 self.container.mux(packet)
 
-    def _join(self):
-        while self.thread is not None and self.thread.is_alive():
-            self.thread.join(timeout=0.1)
-
     def finish(self, overwrite=False):
         """Encode what is queued and move the finished video into place, over an
         existing file only with ``overwrite``."""
-        self._put(None)
-        self._join()
+        self._put(self.queue, None)
+        while self.error is None and any(thread.is_alive() for thread in self.threads):
+            self.threads[-1].join(timeout=0.1)
         self._raise_error()
         if self.stream is None:
             raise ValueError("Cannot write an empty video.")
@@ -239,10 +264,12 @@ class VideoWriter:
         publish(self.temporary, self.path, overwrite)
 
     def __exit__(self, exc_type, exc, traceback):
-        # After an error or a cancel the thread stops after its current frame, but it may
+        # After an error or a cancel the threads stop after their current frame, but one may
         # be in a long call of the encoder. Once stop is set it leaves the container alone.
         self.stop.set()
-        self.thread.join(timeout=self.STOP_SECONDS)
+        until = time.monotonic() + self.STOP_SECONDS
+        for thread in self.threads:
+            thread.join(timeout=max(0, until - time.monotonic()))
         try:
             with self.container_lock:
                 if self.container is not None:
